@@ -15,7 +15,7 @@ San Andreas in the browser, with an experimental invite-only online room mode. S
 
 Weapons reload automatically. Use the map to set a waypoint. In flight, W/S changes throttle, Arrow Up/Down controls pitch, A/D banks, Q/E steers the rudder, and G toggles retractable gear. Use T to switch the Hydra's flight mode.
 
-Choose **Start Game → New Game** to play the opening. Existing saves are kept. At a save point, choose one of eight slots and confirm. To continue, choose **Start Game → Load Game** and select your save. Saves belong to this browser and site.
+Choose **Start Game → New Game** to play the opening. Existing saves are kept. At a save point, choose a slot and confirm. To continue, choose **Start Game → Load Game** and select a save. Personal slots belong to this browser and site.
 
 Start Game also plays one of the original loading cues. The [startup media guide](docs/ASSETS.md#startup-movies-and-music) explains how to use local copies of the optional logo and title movies.
 
@@ -42,7 +42,9 @@ npm run dev
 
 Open the printed Vite address and choose **Play with friends → Create room**. Share the shown room code; friends choose **Join by code**. The room server listens on port 8787. On the same Wi-Fi, a friend can open the host computer's LAN address. Players need a reachable party server; for a published HTTPS game page, set `VITE_PARTY_SERVER` to a secure WebSocket (`wss://`) endpoint, usually provided by a reverse proxy. Invite links carry the room code and server address.
 
-The first room prototype shares player positions and headings for up to four players. Each browser still runs its own mission scripts, campaign progress, and save; coordinated story missions are not implemented yet.
+Rooms support up to four players and share player positions and headings. The room host publishes saved checkpoints to the room; each friend's browser stores a copy in a reserved **Shared room save** slot, leaving their personal slots intact. Use the invite link before starting, then choose **Start Game → Load Game → Shared room save**. If a friend is already playing, they need to reload and load that slot to apply a newer shared checkpoint. Active mission scripts still run separately on each browser, so this shares saved campaign progress rather than synchronizing a live co-op mission.
+
+The active room keeps its latest checkpoint in server memory. Every participant also keeps a browser copy, so if the free service wakes with an empty room after sleeping, create a new room from any participant's browser to publish that copy again.
 
 ## Render deployment
 

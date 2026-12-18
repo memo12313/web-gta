@@ -7,6 +7,8 @@ import { extname, resolve, sep } from 'node:path';
 const PORT = Number(process.env.PORT || process.env.PARTY_PORT || 8787);
 const HOST = process.env.PARTY_HOST || '0.0.0.0';
 const ROOM_CAPACITY = 4;
+const MAX_SAVE_LENGTH = 512 * 1024;
+const MAX_MESSAGE_LENGTH = 1100 * 1024;
 const DIST = resolve('dist');
 const MIME_TYPES = new Map([
   ['.html', 'text/html; charset=utf-8'], ['.js', 'text/javascript; charset=utf-8'],
@@ -19,6 +21,18 @@ const MIME_TYPES = new Map([
 const rooms = new Map();
 const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const colors = ['#75d49a', '#f5bd4f', '#7db9ff', '#ff8b7e'];
+
+function validSave(value) {
+  if (typeof value !== 'string' || value.length > MAX_SAVE_LENGTH) return undefined;
+  try {
+    const save = JSON.parse(value);
+    const location = save?.savedLocation;
+    if (save?.version !== 1 || !location ||
+        ![location.x, location.y, location.z, location.heading, location.timeMinutes]
+          .every(number => typeof number === 'number' && Number.isFinite(number))) return undefined;
+    return value;
+  } catch { return undefined; }
+}
 
 const server = createServer((request, response) => {
   if (request.url === '/healthz') {
@@ -74,10 +88,10 @@ function receive(client, chunk) {
     } else if (length === 127) {
       if (client.buffer.length < 10) return;
       const wide = client.buffer.readBigUInt64BE(2);
-      if (wide > 65536n) return close(client, 1009, 'Message too large');
+      if (wide > BigInt(MAX_MESSAGE_LENGTH)) return close(client, 1009, 'Message too large');
       length = Number(wide); offset = 10;
     }
-    if (length > 65536) return close(client, 1009, 'Message too large');
+    if (length > MAX_MESSAGE_LENGTH) return close(client, 1009, 'Message too large');
     if (client.buffer.length < offset + 4 + length) return;
     const mask = client.buffer.subarray(offset, offset + 4); offset += 4;
     const payload = Buffer.from(client.buffer.subarray(offset, offset + length));
@@ -96,7 +110,7 @@ function receive(client, chunk) {
 function handle(client, message) {
   if (message.type === 'create') {
     const code = newRoomCode();
-    rooms.set(code, new Map());
+    rooms.set(code, { owner: client.id, members: new Map(), save: validSave(message.save) });
     join(client, code, message.name);
     return;
   }
@@ -104,16 +118,24 @@ function handle(client, message) {
     const code = String(message.code || '').toUpperCase();
     const room = rooms.get(code);
     if (!room) return send(client, { type: 'error', message: 'Room not found. Check the invite code.' });
-    if (room.size >= ROOM_CAPACITY) return send(client, { type: 'error', message: 'This room is full (4 players maximum).' });
+    if (room.members.size >= ROOM_CAPACITY) return send(client, { type: 'error', message: 'This room is full (4 players maximum).' });
+    if (!room.save) room.save = validSave(message.save);
     join(client, code, message.name);
     return;
   }
   if (message.type === 'state' && client.room) {
-    const member = rooms.get(client.room)?.get(client.id);
+    const member = rooms.get(client.room)?.members.get(client.id);
     const state = validState(message.state);
     if (!member || !state) return;
     member.state = state;
     broadcast(client.room);
+    return;
+  }
+  if (message.type === 'save' && client.room) {
+    const room = rooms.get(client.room), save = validSave(message.save);
+    if (!room || room.owner !== client.id || !save) return;
+    room.save = save;
+    broadcastSave(client.room, client.id);
     return;
   }
   if (message.type === 'leave') leave(client);
@@ -122,12 +144,13 @@ function handle(client, message) {
 function join(client, code, requestedName) {
   leave(client, false);
   const room = rooms.get(code);
-  if (!room || room.size >= ROOM_CAPACITY) return send(client, { type: 'error', message: 'This room is unavailable.' });
+  if (!room || room.members.size >= ROOM_CAPACITY) return send(client, { type: 'error', message: 'This room is unavailable.' });
+  if (!room.owner) room.owner = client.id;
   const name = String(requestedName || 'Player').replace(/[^\p{L}\p{N} _-]/gu, '').trim().slice(0, 18) || 'Player';
   const state = { x: 0, y: 0, z: 0, heading: 0 };
-  room.set(client.id, { id: client.id, name, color: colors[room.size % colors.length], state });
+  room.members.set(client.id, { id: client.id, name, color: colors[room.members.size % colors.length], state });
   client.room = code;
-  send(client, { type: 'joined', room: code, playerId: client.id });
+  send(client, { type: 'joined', room: code, playerId: client.id, hostId: room.owner, save: room.save });
   broadcast(code);
 }
 
@@ -141,9 +164,19 @@ function validState(value) {
 function broadcast(code) {
   const room = rooms.get(code);
   if (!room) return;
-  const members = [...room.values()];
-  const packet = { type: 'room', members };
+  const members = [...room.members.values()];
+  const packet = { type: 'room', members, hostId: room.owner };
   for (const member of members) {
+    const client = clients.get(member.id);
+    if (client) send(client, packet);
+  }
+}
+
+function broadcastSave(code, from) {
+  const room = rooms.get(code);
+  if (!room?.save) return;
+  const packet = { type: 'shared-save', save: room.save, from };
+  for (const member of room.members.values()) {
     const client = clients.get(member.id);
     if (client) send(client, packet);
   }
@@ -164,9 +197,9 @@ function leave(client, announce = true) {
   const code = client.room;
   client.room = undefined;
   const room = rooms.get(code);
-  room?.delete(client.id);
-  if (room?.size) { if (announce) broadcast(code); }
-  else rooms.delete(code);
+  room?.members.delete(client.id);
+  if (room?.owner === client.id) room.owner = room.members.keys().next().value ?? '';
+  if (room?.members.size && announce) broadcast(code);
 }
 
 function send(client, value) {

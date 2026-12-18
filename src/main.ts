@@ -48,7 +48,7 @@ import {STAT_CALORIES,STAT_CITY_UNLOCKED,STAT_COST_OF_PROPERTY_DAMAGED,STAT_KILL
 import {NativeShinyTexts} from './render/NativeShinyTexts';
 import {pedSignalQuad,type ShinyQuad} from './world/nativeShinyTexts';
 import {nativeWeaponMovement} from './weapons/nativeWeaponMovement';
-import {Progression,readCheckpointSlot,type CheckpointSlot} from './simulation/Progression';
+import {Progression,readCheckpointSlot,PROGRESSION_SHARED_KEY,PROGRESSION_STORAGE_KEY,type CheckpointSlot} from './simulation/Progression';
 import {captureShoppingCheckpoint,restoreShoppingCheckpoint} from './simulation/shoppingCheckpoint';
 import {captureIntroCheckpoint,hasIntroStoryProgress,restoreIntroCheckpoint} from './simulation/introCheckpoint';
 import type {RoadTrafficHazards,WeavePed,WeaveTraffic,WeaveVehicle} from './vehicle/nativeCarCtrl';
@@ -1513,7 +1513,21 @@ async function boot() {
   let surfaceAudio: ReturnType<typeof readSurfaceAudio> | undefined;
   let roadSurfaces:Awaited<ReturnType<typeof import('./assets/worldRoadMaterials').loadWorldRoadMaterials>>|undefined;
   const render = new GameRenderer(canvas, sim);
-  const party = new PartyMode(render.scene, () => ({ ...sim.player.position, heading: sim.player.heading }), app);
+  const progressionRef:{current?:Progression}={};
+  const party = new PartyMode(render.scene, () => ({ ...sim.player.position, heading: sim.player.heading }), app, {
+    read:()=>{
+      if(progressionRef.current)return progressionRef.current.getShareableSave();
+      try{
+        const url=new URL(location.href),slot=readCheckpointSlot(url.searchParams.get('load-slot'))??1;
+        const key=slot===1?PROGRESSION_STORAGE_KEY:`${PROGRESSION_STORAGE_KEY}.slot${slot}`;
+        return localStorage.getItem(PROGRESSION_SHARED_KEY)??localStorage.getItem(key)??undefined;
+      }catch{return undefined;}
+    },
+    write:record=>{
+      if(progressionRef.current)return progressionRef.current.receiveSharedSave(record);
+      try{localStorage.setItem(PROGRESSION_SHARED_KEY,record);return true;}catch{return false;}
+    },
+  });
   const occupants=new VehicleOccupants(render.scene,new URL(`${import.meta.env.BASE_URL}play/world/`,location.href).href);
   const sirens=new SirenLights();
   const skids=new Skidmarks(render.scene);
@@ -2187,7 +2201,14 @@ async function boot() {
   }
   // Opening the title never resumes slot 1 implicitly. The title's clean
   // session can enter the prologue without downloading the whole page again.
-  const progression=new Progression(weapons.inventory,sim,progressStorage,freshGame||campaign&&loadSlot===undefined,campaign,loadSlot);
+  await party.waitForInitialJoin();
+  const progression=new Progression(weapons.inventory,sim,progressStorage,freshGame||campaign&&loadSlot===undefined,campaign,loadSlot,()=>party.isHost);
+  progressionRef.current=progression;
+  progression.onSaved=(record,slot)=>{
+    if(!party.isHost)return;
+    const shared=progression.shareSavedCheckpoint(record,slot);
+    if(shared)party.publishSharedSave(shared);
+  };
   function restorePropertyProgress(script?:NonNullable<typeof mission>){
     if(!progression.ownedProperties.size&&!progression.propertyOffers.size)return;
     const runtime=script?.runtime,space=runtime?.scriptSpace;
@@ -2254,14 +2275,15 @@ async function boot() {
   const saveDescription=saveDialog.querySelector<HTMLElement>('.checkpoint-description')!;
   const saveStoryLimit=saveDialog.querySelector<HTMLElement>('[data-checkpoint-story-limit]')!;
   const saveError=saveDialog.querySelector<HTMLElement>('.checkpoint-error')!;
-  function renderCheckpointSlots(list:HTMLElement,slots:readonly CheckpointSlot[],allowEmpty:boolean,select:(slot:CheckpointSlot)=>void){
+  function renderCheckpointSlots(list:HTMLElement,slots:readonly CheckpointSlot[],allowEmpty:boolean,select:(slot:CheckpointSlot)=>void,disabled:(slot:CheckpointSlot)=>boolean=()=>false){
     list.replaceChildren(...slots.map(slot=>{
       const button=document.createElement('button'),status=document.createElement('small');
       const occupancy=slot.occupied?'Saved game':'Empty';
-      button.type='button';button.textContent=`Slot ${slot.number}`;status.textContent=slot.mission??occupancy;
-      button.setAttribute('aria-label',`Slot ${slot.number} ${occupancy}`);
+      const label=slot.shared?'Shared room save':`Slot ${slot.number}`;
+      button.type='button';button.textContent=label;status.textContent=slot.mission??occupancy;
+      button.setAttribute('aria-label',`${label} ${occupancy}`);
       if(slot.mission)button.setAttribute('aria-description',slot.mission);
-      button.append(status);button.disabled=!allowEmpty&&!slot.occupied;button.onclick=()=>select(slot);
+      button.append(status);button.disabled=(!allowEmpty&&!slot.occupied)||disabled(slot);button.onclick=()=>select(slot);
       return button;
     }));
   }
@@ -2302,15 +2324,16 @@ async function boot() {
     saveStoryLimit.textContent='This checkpoint keeps your location and supported stats, but cannot resume this part of the story.';
     let selected:CheckpointSlot|undefined;
     const showSlots=(focus:boolean)=>{
-      const slots=progression.checkpointSlots();
+      const slots=progression.checkpointSlots(party.isHost);
       selected=undefined;saveBack.hidden=true;saveButton.hidden=true;saveSlots.hidden=!slots;saveError.hidden=!!slots;
       saveDescription.textContent='Select a slot for this checkpoint.';
       if(!slots){saveError.textContent='Save slots are unavailable. Check browser storage and reopen the save menu.';return;}
       renderCheckpointSlots(saveSlots,slots,true,slot=>{
         selected=slot;saveSlots.hidden=true;saveBack.hidden=false;saveButton.hidden=false;saveError.hidden=true;
-        saveDescription.textContent=slot.occupied?`Replace the saved game in slot ${slot.number}?`:`Save your game to slot ${slot.number}?`;
+        const label=slot.shared?'shared room save':`slot ${slot.number}`;
+        saveDescription.textContent=slot.occupied?`Replace the saved game in the ${label}?`:`Save your game to the ${label}?`;
         saveBack.focus();
-      });
+      },slot=>!!slot.shared&&!party.isHost);
       if(focus)saveSlots.querySelector('button')?.focus();
     };
     if(chooseSlot)showSlots(false);
@@ -4545,19 +4568,20 @@ async function boot() {
       renderCheckpointSlots(campaignSlots,slots,false,slot=>{
         campaignSlots.hidden=true;campaignConfirm.hidden=false;campaignBack.textContent='No';
         campaignConfirm.textContent=action==='load'?'Load selected game':'Delete selected game';
-        campaignDescription.textContent=action==='load'?`Load the saved game in slot ${slot.number}?`:`Delete the saved game in slot ${slot.number}?`;
+        const label=slot.shared?'shared room save':`slot ${slot.number}`;
+        campaignDescription.textContent=action==='load'?`Load the ${label}?`:`Delete the ${label}?`;
         campaignBack.onclick=()=>choose(slot.number);
         campaignConfirm.onclick=()=>{
           if(action==='load'&&progression.checkpointSlots()?.find(s=>s.number===slot.number)?.record===slot.record){
             loadCampaignSlot(slot.number);return;
           }
           if(action==='delete'&&progression.deleteCheckpoint(slot)){
-            campaignDialog.close();updateCampaignSlots();hud.menuMessage(`Slot ${slot.number} deleted.`);return;
+            campaignDialog.close();updateCampaignSlots();hud.menuMessage(`${slot.shared?'Shared room save':`Slot ${slot.number}`} deleted.`);return;
           }
           campaignError.textContent='The slot could not be opened or changed. Go back and select it again.';campaignError.hidden=false;
         };
         campaignBack.focus();
-      });
+      },slot=>action==='delete'&&!!slot.shared&&!party.isHost);
       const preferred=focus===undefined?undefined:campaignSlots.querySelectorAll('button')[focus-1];
       (preferred&&!preferred.disabled?preferred:campaignSlots.querySelector<HTMLButtonElement>('button:enabled')??campaignBack).focus();
     };

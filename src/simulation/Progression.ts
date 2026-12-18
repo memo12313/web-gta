@@ -25,12 +25,15 @@ import {readSavedWeather,type SavedWeather} from '../world/nativeWeather';
 import {readSavedExtraColour,type SavedExtraColour} from '../world/LocalTimecycle';
 import {checkpointMissionTitle,readIntroCheckpoint,type IntroCheckpoint} from './introCheckpoint';
 const KEY='web-gta.progress.v1';
+export const PROGRESSION_STORAGE_KEY=KEY;
+export const PROGRESSION_SHARED_KEY='web-gta.progress.shared.v1';
 export const CHECKPOINT_SLOT_COUNT=8;
-export interface CheckpointSlot {number:number;record:string|null;occupied:boolean;mission?:string}
+export const SHARED_CHECKPOINT_SLOT=9;
+export interface CheckpointSlot {number:number;record:string|null;occupied:boolean;mission?:string;shared?:boolean}
 export function readCheckpointSlot(value:string|null){
- return value&&/^[1-8]$/.test(value)?Number(value):undefined;
+ return value&&/^(?:[1-8]|9)$/.test(value)?Number(value):undefined;
 }
-const checkpointKey=(slot:number)=>slot===1?KEY:`${KEY}.slot${slot}`;
+const checkpointKey=(slot:number)=>slot===SHARED_CHECKPOINT_SLOT?PROGRESSION_SHARED_KEY:slot===1?KEY:`${KEY}.slot${slot}`;
 // The completion latch COPCAR reads before awarding the level 12 upgrade in the bundled MAIN.SCM.
 const VIGILANTE_COMPLETED=1488*4;
 const validMoney=(n:number)=>Number.isInteger(n)&&n>=-9999999&&n<=999999999;
@@ -173,7 +176,7 @@ export class Progression {
  get replacesCheckpoint(){return !!this.savedLocation||this.preserveCheckpoint;}
  get canAutosave(){return !this.manualSavesOnly;}
  /** A fresh game skips loading the old record. Campaign slots change only on a confirmed save. */
- constructor(private inventory:WeaponInventory,private sim:Simulation,private storage?:Pick<Storage,'getItem'|'setItem'>,fresh=false,private manualSavesOnly=false,private activeSlot=1){
+ constructor(private inventory:WeaponInventory,private sim:Simulation,private storage?:Pick<Storage,'getItem'|'setItem'>,fresh=false,private manualSavesOnly=false,private activeSlot=1,private canWriteSharedSlot:()=>boolean=()=>true){
   try{
    this.lastStored=storage?.getItem(checkpointKey(activeSlot));
    const data=readSave(this.lastStored);this.revision=saveRevision(data?.revision);
@@ -411,24 +414,65 @@ export class Progression {
  /** Told once when the periodic save starts failing (storage full, blocked, or the save too long), and again only
   * after one has succeeded since. */
  onSaveFailed?:(reason:'storage'|'conflict')=>void;
+ onSaved?:(record:string,slot:number)=>void;
  private saveFailing=false;
  private autosave(){
   if(!this.storage)return;
   const ok=this.save();if(!ok&&!this.saveFailing)this.onSaveFailed?.(this.conflict?'conflict':'storage');this.saveFailing=!ok;
  }
- checkpointSlots():CheckpointSlot[]|undefined{
+ checkpointSlots(includeEmptyShared=false):CheckpointSlot[]|undefined{
   if(!this.storage)return;
   const storage=this.storage;
   try{
-   return Array.from({length:CHECKPOINT_SLOT_COUNT},(_,i)=>{
+   const slots:CheckpointSlot[]=Array.from({length:CHECKPOINT_SLOT_COUNT},(_,i)=>{
     const number=i+1,record=storage.getItem(checkpointKey(number)),data=readSave(record);
     const occupied=data?.reset!==true&&validCheckpointLocation(data?.savedLocation);
     const intro=occupied?readIntroCheckpoint(data.savedLocation.intro):undefined;
     const mission=intro&&checkpointMissionTitle(intro);
     return {number,record,occupied,mission};
    });
+   const sharedRecord=storage.getItem(PROGRESSION_SHARED_KEY);
+   if(sharedRecord||includeEmptyShared){
+    const data=readSave(sharedRecord),occupied=data?.reset!==true&&validCheckpointLocation(data?.savedLocation);
+    const intro=occupied?readIntroCheckpoint(data.savedLocation.intro):undefined;
+    slots.push({number:SHARED_CHECKPOINT_SLOT,record:sharedRecord,occupied,mission:intro&&checkpointMissionTitle(intro),shared:true});
+   }
+   return slots;
   }catch{return undefined;}
  }
+ /** Return the group's last checkpoint, or this player's saved checkpoint when starting a new room. */
+ getShareableSave(){
+  const storage=this.storage;if(!storage)return undefined;
+  try{
+   if(this.activeSlot!==SHARED_CHECKPOINT_SLOT&&(this.hadSave||this.savedLocation)){
+    const record=storage.getItem(checkpointKey(this.activeSlot)),data=readSave(record);
+    if(data&&validCheckpointLocation(data.savedLocation))return record??undefined;
+   }
+   const shared=storage.getItem(PROGRESSION_SHARED_KEY),sharedData=readSave(shared);
+   if(sharedData&&validCheckpointLocation(sharedData.savedLocation))return shared;
+   return undefined;
+  }catch{return undefined;}
+ }
+ /** Copy a room checkpoint to its reserved slot without replacing personal saves. */
+ receiveSharedSave(record:string){
+  const storage=this.storage,data=readSave(record);
+  if(!storage||!data||!validCheckpointLocation(data.savedLocation))return false;
+  try{storage.setItem(PROGRESSION_SHARED_KEY,record);return true;}catch{return false;}
+ }
+ /** Mirror a host checkpoint to the shared slot and return the record sent to everyone. */
+ shareSavedCheckpoint(record:string,sourceSlot=this.activeSlot){
+  const storage=this.storage,data=readSave(record);
+  if(!storage||!data||!validCheckpointLocation(data.savedLocation))return undefined;
+  if(sourceSlot===SHARED_CHECKPOINT_SLOT)return record;
+  try{
+   const current=readSave(storage.getItem(PROGRESSION_SHARED_KEY));
+   const shared=JSON.stringify({...data,revision:nextRevision(saveRevision(current?.revision))});
+   if(shared.length>MAX_SAVE_LENGTH)return undefined;
+   storage.setItem(PROGRESSION_SHARED_KEY,shared);
+   return shared;
+  }catch{return undefined;}
+ }
+ get activeSaveSlot(){return this.activeSlot;}
  /** Save local progress only while the record still matches the one this session observed. */
  save(checkpoint?:{location:SavedLocation;daysPassed?:number;storedCars?:Progression['storedCars'];mapVisibility?:SavedMapVisibility;buildingSwaps?:SavedBuildingSwaps},slot?:CheckpointSlot){
   if(!this.canAutosave&&!checkpoint)return false;
@@ -462,6 +506,7 @@ export class Progression {
     tags:this.tags,zonesVisited:this.zones.save(),storedCars:checkpoint?.storedCars??this.storedCars,mapVisibility,buildingSwaps,
    });
    const number=slot?.number??this.activeSlot,key=checkpointKey(number);
+   if(number===SHARED_CHECKPOINT_SLOT&&!this.canWriteSharedSlot())return false;
    const current=this.storage.getItem(key);
    if(this.lastStored===undefined&&current===null)this.lastStored=null;
    if(current!==(slot?slot.record:this.lastStored)){if(number===this.activeSlot)this.conflict=true;return false;}
@@ -473,6 +518,7 @@ export class Progression {
     this.storage.setItem(key,text);
     this.activeSlot=number;this.conflict=false;
     this.lastStored=text;this.lastSavedState=state;this.revision=revision;
+    try{this.onSaved?.(text,number);}catch{/* The local checkpoint remains valid if online sharing is unavailable. */}
    }
    if(checkpoint){this.preserveCheckpoint=false;this.savedLocation=checkpoint.location;this.savedMapVisibility=mapVisibility;this.savedBuildingSwaps=buildingSwaps;this.killStats=kills;this.visits=visits;}
    return true;
@@ -481,6 +527,7 @@ export class Progression {
  /** Delete Game must not remove a checkpoint replaced by another tab since the title loaded. */
  deleteCheckpoint(slot?:CheckpointSlot){
   const storage=this.storage;if(!storage||(slot?!slot.occupied:!this.savedLocation||this.conflict))return false;
+  if(slot?.number===SHARED_CHECKPOINT_SLOT&&!this.canWriteSharedSlot())return false;
   try{
    const number=slot?.number??this.activeSlot,key=checkpointKey(number),current=storage.getItem(key);
    if(current!==(slot?slot.record:this.lastStored)){if(number===this.activeSlot)this.conflict=true;return false;}

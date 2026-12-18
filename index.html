@@ -77,7 +77,7 @@
       <dialog id="party-dialog" aria-labelledby="party-title">
         <div class="party-panel">
           <h2 id="party-title">Play with friends</h2>
-          <p class="party-intro">Create a room, share its code, and join friends in San Andreas. Each player currently keeps their own mission and save.</p>
+          <p class="party-intro">The host's saved checkpoint is shared with everyone. Load “Shared room save” to use the same campaign progress. Active missions still run separately.</p>
           <label for="party-name">Player name</label>
           <input id="party-name" maxlength="18" autocomplete="nickname" placeholder="Player">
           <button id="party-create" type="button">Create room</button>
@@ -89,7 +89,7 @@
           </div>
           <label for="party-invite">Invite link</label>
           <div class="party-join-row"><input id="party-invite" readonly><button id="party-copy" type="button">Copy</button></div>
-          <p id="party-status" role="status" aria-live="polite">Start a local party server, then create or join a room.</p>
+          <p id="party-status" role="status" aria-live="polite">Create or join a room to share a checkpoint with friends.</p>
           <button id="party-close" type="button" class="party-close">Close</button>
         </div>
       </dialog>
