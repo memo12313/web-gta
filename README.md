@@ -1,6 +1,6 @@
 # San Andreas browser game
 
-A single-player browser game. Start the campaign or continue from a saved checkpoint. [Play on GitHub Pages](https://sir-teo.github.io/web-gta/)
+San Andreas in the browser, with an experimental invite-only online room mode. Start the campaign or continue from a saved checkpoint. [Play the published single-player build on GitHub Pages](https://sir-teo.github.io/web-gta/)
 
 ## Play
 
@@ -31,8 +31,22 @@ Start Game also plays one of the original loading cues. The [startup media guide
 
 ```sh
 npm install
+npm run party
+```
+
+In a second terminal, start the game page:
+
+```sh
 npm run dev
 ```
+
+Open the printed Vite address and choose **Play with friends → Create room**. Share the shown room code; friends choose **Join by code**. The room server listens on port 8787. On the same Wi-Fi, a friend can open the host computer's LAN address. Players need a reachable party server; for a published HTTPS game page, set `VITE_PARTY_SERVER` to a secure WebSocket (`wss://`) endpoint, usually provided by a reverse proxy. Invite links carry the room code and server address.
+
+The first room prototype shares player positions and headings for up to four players. Each browser still runs its own mission scripts, campaign progress, and save; coordinated story missions are not implemented yet.
+
+## Render deployment
+
+The root `render.yaml` deploys the built game and its room server together as one Node web service. To publish it, connect a Git repository containing this file to Render, create a Blueprint from that repository, and deploy it. The resulting `onrender.com` address serves the game and its secure room connection. Render's free web service spins down after 15 minutes without traffic and can take about a minute to wake up again.
 
 Use `npm run build` for static hosting. GitHub Pages uses `BASE_PATH=/web-gta/`. The development server has the same campaign menu. Open **Controls** for the local texture and model workshops. The local sandbox at `/?direct-play` also includes the aircraft launcher on the map and the developer equipment menu. See the [entry page checks](docs/research/gameplay-audit/entry-page.md) for the simulation shortcuts and startup measurements.
 

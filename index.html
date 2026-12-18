@@ -48,6 +48,7 @@
               <button id="menu-map" hidden>Map</button>
               <button id="brief" hidden>Brief</button>
               <button id="controls" disabled>Controls</button>
+              <button id="party-open">Play with friends</button>
               <button id="display" disabled>Display</button>
               <button id="audio" disabled>Audio</button>
               <button id="title-back" hidden>Back</button>
@@ -73,6 +74,25 @@
           </div>
         </div>
       </section></div>
+      <dialog id="party-dialog" aria-labelledby="party-title">
+        <div class="party-panel">
+          <h2 id="party-title">Play with friends</h2>
+          <p class="party-intro">Create a room, share its code, and join friends in San Andreas. Each player currently keeps their own mission and save.</p>
+          <label for="party-name">Player name</label>
+          <input id="party-name" maxlength="18" autocomplete="nickname" placeholder="Player">
+          <button id="party-create" type="button">Create room</button>
+          <div class="party-join-row">
+            <label for="party-code">Room code</label>
+            <input id="party-code" maxlength="8" autocomplete="off" placeholder="ABC123">
+            <button id="party-join" type="button">Join by code</button>
+            <button id="party-copy-code" type="button">Copy code</button>
+          </div>
+          <label for="party-invite">Invite link</label>
+          <div class="party-join-row"><input id="party-invite" readonly><button id="party-copy" type="button">Copy</button></div>
+          <p id="party-status" role="status" aria-live="polite">Start a local party server, then create or join a room.</p>
+          <button id="party-close" type="button" class="party-close">Close</button>
+        </div>
+      </dialog>
     </div>
     <noscript><p>Enable JavaScript to play.</p></noscript>
     <script type="module" src="/src/main.ts"></script>
