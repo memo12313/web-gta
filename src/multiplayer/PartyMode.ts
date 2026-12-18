@@ -4,13 +4,16 @@ import type { NativeCharacter } from '../render/NativeCharacter';
 type PlayerState = { x: number; y: number; z: number; heading: number; speed: number; sprinting: boolean; walking: boolean; grounded: boolean; crouched: boolean };
 type RoomMember = { id: string; name: string; color: string; state: PlayerState };
 type RemoteActor = { root: THREE.Group; character?: NativeCharacter; position: THREE.Vector3; target: THREE.Vector3; heading: number; state: PlayerState; lastFrameAt: number };
+export type PartyNpcHit = { id:number; damage:number; weapon:number; direction:{x:number;z:number}; piece?:number };
 type PartyMessage =
   | { type: 'joined'; room: string; playerId: string; hostId: string; save?: string }
-  | { type: 'room'; members: RoomMember[]; hostId: string }
+  | { type: 'room'; members: RoomMember[]; hostId: string; world?: unknown }
+  | { type: 'npc-hit'; from: string; hit: PartyNpcHit }
   | { type: 'shared-save'; save: string; from: string }
   | { type: 'error'; message: string };
 
 type SharedSave = { read: () => string | undefined; write: (record: string) => boolean };
+type WorldSync = { setAuthority?:(host:boolean)=>void; snapshot?:()=>unknown; applySnapshot?:(snapshot:unknown)=>void; applyNpcHit?:(hit:PartyNpcHit)=>void };
 
 /** Invite-only room presence and host-owned shared checkpoints for the browser game. */
 export class PartyMode {
@@ -36,6 +39,7 @@ export class PartyMode {
     private readonly root: ParentNode = document,
     private readonly sharedSave?: SharedSave,
     private readonly createReplica?: () => NativeCharacter | undefined,
+    private readonly worldSync?: WorldSync,
   ) {
     this.roomReady = new Promise(resolve => { this.resolveRoomReady = resolve; });
     this.openButton = root.querySelector<HTMLButtonElement>('#party-open')!;
@@ -75,6 +79,7 @@ export class PartyMode {
   }
 
   get isHost(): boolean { return this.host; }
+  get isJoined(): boolean { return !!this.roomCode; }
 
   publishSharedSave(record?: string): void {
     const save = record ?? this.sharedSave?.read();
@@ -85,7 +90,8 @@ export class PartyMode {
   frame(now: number): void {
     const local = this.getLocalState();
     if (this.socket?.readyState === WebSocket.OPEN && now - this.lastSentAt >= 100) {
-      this.socket.send(JSON.stringify({ type: 'state', state: local }));
+      const world=this.host?this.worldSync?.snapshot?.():undefined;
+      this.socket.send(JSON.stringify({ type: 'state', state: local, ...(world!==undefined?{world}:{}) }));
       this.lastSentAt = now;
     }
     for (const actor of this.actors.values()) {
@@ -112,6 +118,11 @@ export class PartyMode {
         actor.character.update(pose,1);
       }
     }
+  }
+
+  sendNpcHit(hit:PartyNpcHit):void {
+    if(this.host||this.socket?.readyState!==WebSocket.OPEN)return;
+    this.socket.send(JSON.stringify({type:'npc-hit',hit}));
   }
 
   dispose(): void {
@@ -158,10 +169,15 @@ export class PartyMode {
     let message: PartyMessage;
     try { message = JSON.parse(raw) as PartyMessage; } catch { return; }
     if (message.type === 'error') { this.setStatus(message.message); this.resolveRoomReady(); return; }
+    if(message.type==='npc-hit'){
+      if(this.host&&message.from!==this.playerId)this.worldSync?.applyNpcHit?.(message.hit);
+      return;
+    }
     if (message.type === 'joined') {
       this.roomCode = message.room;
       this.playerId = message.playerId;
       this.host = message.hostId === message.playerId;
+      this.worldSync?.setAuthority?.(this.host);
       this.codeInput.value = message.room;
       if (message.save && !this.sharedSave?.write(message.save)) {
         this.setStatus('The room is connected, but the shared save could not be stored in this browser.');
@@ -190,7 +206,9 @@ export class PartyMode {
     }
     if (message.type === 'room') {
       this.host = message.hostId === this.playerId;
+      this.worldSync?.setAuthority?.(this.host);
       const members = message.members.filter(member => member.id !== this.playerId);
+      if(!this.host&&message.world!==undefined)this.worldSync?.applySnapshot?.(message.world);
       const present = new Set(members.map(member => member.id));
       for (const [id, actor] of this.actors) if (!present.has(id)) { this.removeActor(actor.root); this.actors.delete(id); }
       for (const member of members) this.updateActor(member);

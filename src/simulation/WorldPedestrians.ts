@@ -176,6 +176,8 @@ function clearScriptArrest(p:Pedestrian){
  p.arrest=0;p.retaliate=0;p.foe=undefined;p.fight=undefined;p.walkRound=undefined;
 }
 export interface Pedestrian {
+ /** Stable room identity assigned by the host while this actor is part of a shared session. */
+ networkId?:number;networkControlled?:boolean;
  /** Decoded brightness from the most recent ground contact. */
  contactBrightness?:number;
  groundContactDue?:boolean;
@@ -699,6 +701,12 @@ type GangLean={car:WorldCar;target:Vector3;phase:'approach'|'face'|'in'|'idle'|'
 
 export class WorldPedestrians {
  private people:Pedestrian[]=[];
+ private networkHost=true;
+ private networkActive=false;
+ private networkWanted=new Set<number>();
+ private pendingNetworkPeds=new Set<number>();
+ private applyingNetworkDamage=false;
+ onNetworkDamage?:(hit:{id:number;damage:number;weapon:number;direction:{x:number;z:number};piece?:number})=>void;
  // A script spawn can mark a new actor as a mission ped after createPed
  // returns. Check eligibility once the population update has finished.
  private readonly newStreetPeds=new Set<Pedestrian>();
@@ -728,7 +736,7 @@ export class WorldPedestrians {
   for(const p of this.people){if(p.health>0)p.deathState=undefined;else if(p.deathState!=='dead')p.deathState=p.corpseHitReady||p.view.reactionPlayedOut?'dead':'dying';}
   const state=(p:Pedestrian|'player')=>{const q=p==='player'?this.sim.player.position:p.actor.player.position;return {position:{x:q.x,y:-q.z,z:q.y+PED_ORIGIN_HEIGHT},dead:p==='player'?this.sim.player.health<=0:p.deathState==='dead'};};
   this.playerPedScanner.tick('player',this.sim.player.health>0,true,15,candidates,state);
-  for(const p of this.people){if(p.collisionWait)continue;const range=p.ranges?.sense??(/^GANG(?:[1-9]|10)$/i.test(pedTypeName(p)??'')?40:15);
+  for(const p of this.people){if(p.collisionWait||p.networkControlled)continue;const range=p.ranges?.sense??(/^GANG(?:[1-9]|10)$/i.test(pedTypeName(p)??'')?40:15);
    (p.pedScanner??=new NativePedScanner()).tick(p,p.health>0,false,range,candidates,state);
    if(p.health>0)(p.vehicleScanner??=new NativeEntityScanner()).scan(()=>state(p).position,range,
     ()=>vehicles??=[...(this.scanVehicles?.()??cars)],vehicle=>{
@@ -857,6 +865,81 @@ export class WorldPedestrians {
  private error?:string;
  constructor(private sim:Simulation,private scene:Scene,base:string,private playerView:()=>NativeCharacter|undefined,private law?:WantedSystem){
   this.catalogLoad=openWorldPedestrians(base,!!law).then(c=>{if(this.disposed)return undefined;this.catalog=c;this.installPlayerReactions();return c;}).catch(e=>{this.error=String(e);return undefined;});
+ }
+ setNetworkAuthority(host:boolean){
+  this.networkActive=true;this.networkHost=host;
+  if(host)for(const p of this.people){p.networkId=p.id;p.networkControlled=false;}
+ }
+ networkSnapshot(){
+  if(!this.networkHost)return [];
+  return this.people.slice(0,192).map(p=>({id:p.id,model:p.modelRef,x:p.actor.player.position.x,y:p.actor.player.position.y,z:p.actor.player.position.z,
+   heading:p.actor.player.heading,speed:p.actor.player.speed,health:p.health,armour:p.armour??0,down:p.down>0,
+   reaction:p.view.reactionName,officer:p.officer,gang:p.gang}));
+ }
+ applyNetworkSnapshot(value:unknown){
+  if(this.networkHost||!Array.isArray(value)||!this.catalog)return;
+  this.networkActive=true;
+  const rows=value.filter((row):row is {id:number;model:number|string;x:number;y:number;z:number;heading:number;speed:number;health:number;armour:number;down:boolean;reaction?:string;officer?:boolean;gang?:number}=>
+   !!row&&Number.isSafeInteger(row.id)&&row.id>=0&&(typeof row.model==='string'||Number.isSafeInteger(row.model))&&
+   [row.x,row.y,row.z,row.heading,row.speed,row.health,row.armour].every(Number.isFinite));
+  this.networkWanted=new Set(rows.map(row=>row.id));
+  const used=new Set<Pedestrian>();
+  for(const row of rows){
+   let ped=this.people.find(p=>p.networkControlled&&p.networkId===row.id);
+   if(!ped){
+    const at={x:row.x,y:row.y,z:row.z};let best=35;
+    for(const candidate of this.people){
+     if(used.has(candidate)||candidate.networkControlled||candidate.mission||candidate.modelRef!==row.model)continue;
+     const q=candidate.actor.player.position,d=Math.hypot(q.x-at.x,q.y-at.y,q.z-at.z);
+     if(d<best){best=d;ped=candidate;}
+    }
+    if(ped){ped.networkControlled=true;ped.networkId=row.id;}
+   }
+   if(!ped)ped=this.createNetworkPed(row);
+   if(!ped)continue;
+   used.add(ped);this.applyNetworkPedState(ped,row);
+  }
+  // Ambient crowds are host-owned in a room. Removing the guest's locally generated copies also saves
+  // low-end machines from running two independent pedestrian populations at once.
+  const removed=this.people.filter(p=>!p.mission&&!used.has(p));
+  for(const p of removed)this.remove(p);
+  if(removed.length)this.people=this.people.filter(p=>!removed.includes(p));
+ }
+ applyNetworkNpcHit(hit:{id:number;damage:number;weapon:number;direction:{x:number;z:number};piece?:number}){
+  const p=this.people.find(candidate=>(candidate.networkId??candidate.id)===hit.id);
+  if(!p||p.health<=0)return;
+  this.applyingNetworkDamage=true;
+  try{this.damageCollider(p.collider.handle,hit.damage,hit.direction,'bullet',{weapon:hit.weapon,piece:hit.piece,byPlayer:true});}
+  finally{this.applyingNetworkDamage=false;}
+ }
+ private createNetworkPed(row:{id:number;model:number|string;x:number;y:number;z:number;heading:number;officer?:boolean;gang?:number}):Pedestrian|undefined{
+  const catalog=this.catalog!;
+  if(typeof row.model==='number'){
+   const source=catalog.models[row.model],speeds=catalog.modelSpeeds[row.model],stats=catalog.modelStats[row.model];
+   if(!source)return undefined;
+   return this.registerNetworkPed(row,this.createPed({position:{x:row.x,y:row.y,z:row.z},heading:row.heading,source,officer:!!row.officer,
+    speeds,stats,modelRef:row.model,gang:row.gang}));
+  }
+  if(this.pendingNetworkPeds.has(row.id))return undefined;
+  this.pendingNetworkPeds.add(row.id);
+  void Promise.all([catalog.character(row.model),catalog.characterSpeeds(row.model),catalog.characterStats(row.model)]).then(([source,speeds,stats])=>{
+   if(this.disposed||this.networkHost||!this.networkWanted.has(row.id)||this.people.some(p=>p.networkControlled&&p.networkId===row.id))return;
+   const ped=this.createPed({position:{x:row.x,y:row.y,z:row.z},heading:row.heading,source,officer:!!row.officer,speeds,stats,modelRef:row.model,gang:row.gang});
+   this.registerNetworkPed(row,ped);this.applyNetworkPedState(ped,row);
+  }).catch(()=>{}).finally(()=>this.pendingNetworkPeds.delete(row.id));
+  return undefined;
+ }
+ private registerNetworkPed(row:{id:number;model:number|string;x:number;y:number;z:number;heading:number;officer?:boolean;gang?:number},ped:Pedestrian){
+  ped.networkId=row.id;ped.networkControlled=true;this.newStreetPeds.delete(ped);return ped;
+ }
+ private applyNetworkPedState(p:Pedestrian,row:{x:number;y:number;z:number;heading:number;speed:number;health:number;armour:number;down:boolean;reaction?:string}){
+  const state=p.actor.player;state.position={x:row.x,y:row.y,z:row.z};state.previous={...state.position};state.heading=row.heading;state.speed=row.speed;
+  p.health=row.health;p.armour=row.armour;p.down=row.down?Infinity:0;
+  const center=row.down?.3:.9;p.body.setTranslation({x:row.x,y:row.y+center,z:row.z},true);p.body.setNextKinematicTranslation({x:row.x,y:row.y+center,z:row.z});
+  p.collider.setTranslation({x:row.x,y:row.y+center,z:row.z});
+  if(row.reaction&&row.reaction!==p.view.reactionName&&p.view.hasReaction(row.reaction))p.view.playReaction(row.reaction,row.down?Infinity:undefined);
+  else if(!row.reaction&&p.view.reactionName)p.view.clearReaction();
+  p.view.update(p.actor,1);
  }
   private reactions(c:Catalog){return {...Object.fromEntries([...new Set(['xpressscratch','idle_tired','flee_lkaround_01','gas_cwr','atm','seat_down','seat_idle','seat_up','drown','fall_glide','fall_fall','fall_land','fall_collapse','ko_skid_back','fighta_1','fighta_2','fighta_3','fighta_g','hita_1','hita_2','hita_3','ko_skid_front','getup_front','getup','hit_front','hit_back','hit_l','hit_r','fucku','arrestgun','handsup','handscower','ev_step','ev_dive','getup_front','gun_butt','gun_butt_crouch','hit_gun_butt','car_rollout_lhs','car_rollout_rhs','bike_fallr','bike_fall_off',...NATIVE_DAMAGE_CLIPS])].filter(n=>c.animations[n]).map(n=>[n,c.animations[n]])),...Object.fromEntries(['kill_knife_ped_damage','kill_knife_ped_die','kill_knife_player'].filter(n=>c.stealth[n]).map(n=>[n,c.stealth[n]])),...c.attractorClips};}
  private reactionOwner?:NativeCharacter;
@@ -1533,6 +1616,10 @@ export class WorldPedestrians {
     // CPed::m_pLastEntityDamage: the player, unless nobody did it (`noSource`: drowning or a fall)
     // or someone else did (`byPlayer` false: a blast or a fire he did not start).
     const byPlayer=!hit?.noSource&&hit?.byPlayer!==false;
+    if(p.networkControlled&&!this.networkHost&&byPlayer&&kind==='bullet'&&!this.applyingNetworkDamage){
+     this.onNetworkDamage?.({id:p.networkId??p.id,damage,weapon:hit?.weapon??WEAPON.pistol,direction:{x:direction.x,z:direction.z},piece});
+     return {id:p.id,...pedTypeInfo(p)};
+    }
     if(byPlayer)p.lastDamagedBy={player:true};
     if(kind==='fire')return this.burn(p,damage,byPlayer);
     const wasRecruit=playerGroupMember(this,p);
@@ -2012,6 +2099,7 @@ export class WorldPedestrians {
    // CPopulation::ManagePed: the hard range culls off-screen peds and fades visible ones.
    const pcdm=this.pcdm(),clock=now/1000;this.clock=Math.max(this.clock,clock);
    this.people=this.people.filter(p=>{const keep=(()=>{
+    if(p.networkControlled)return true;
     // CPedGroupMembership::Process drops a dead member from the group at once (PedGroupMembership.cpp:126-136), and a
     // body is no police car's crew or attack wave: the dead fade like anyone else (8 s in a gang war, else 30 s).
     if(p.health<=0){p.follow=false;p.crew=undefined;p.attackWave=false;this.leaveParty(p);}
@@ -2046,8 +2134,9 @@ export class WorldPedestrians {
     }
     return clock<=p.neededUntil||!!this.cameraKeepsPeds?.();
    })();if(!keep)this.remove(p);return keep;});
+   if(this.networkActive&&!this.networkHost)return;
    const catalog=this.catalog,creationBlocked=!!this.ambientCreationBlocked?.();
-   if(gameFrames>0&&this.canStreamPopulationModels(creationBlocked)){
+  if(gameFrames>0&&(!this.networkActive||this.networkHost)&&this.canStreamPopulationModels(creationBlocked)){
     const zone=this.pedZone?.();
     if(zone){
      this.roster??=new ZonePedRoster(catalog.popcycleGroups);
@@ -6636,6 +6725,7 @@ export class WorldPedestrians {
    if(dt>0)this.stepDt=dt;
    const area=this.visibleArea?.();
    for(const p of this.people){
+    if(p.networkControlled){p.body.setEnabled(true);p.outsideArea=false;continue;}
     const outside=!this.inVisibleArea(p,area);
     // A waiting or frozen ped can skip the rest of its update. Keep the
     // physics body in the active scene only, without changing task ownership.
@@ -6657,6 +6747,7 @@ export class WorldPedestrians {
    this.stepPlayerLook(dt,this.clock);
    {const pl=this.sim.player.position,clock=this.clock;
     for(const p of this.people){
+     if(p.networkControlled)continue;
      if(p.outsideArea)continue;
      const q=p.actor.player.position,d=Math.hypot(q.x-pl.x,q.z-pl.z);
      // CPed::ProcessBuoyancy: with the water 0.6 above the ped's centre (0.9 above the feet) the ped is submerged;
@@ -6742,6 +6833,13 @@ export class WorldPedestrians {
     // The controller integrates gravity and landing damage itself, even on a disabled
     // Rapier body. Preserve its pose and tasks while the supporting area is unloaded.
     if(p.outsideArea)continue;
+    if(p.networkControlled){
+     const state=p.actor.player;state.previous={...state.position};
+     const center=p.down>0?.3:.9,q=state.position;
+     p.body.setNextKinematicTranslation({x:q.x,y:q.y+center,z:q.z});
+     p.view.step(dt,{x:0,y:state.speed>.1?1:0,cameraYaw:state.heading,walk:state.speed<=p.walkSpeed,sprint:state.speed>=(p.runSpeed+p.sprintSpeed)/2,jump:false},p.actor);
+     continue;
+    }
     if(p.escapeBoarding&&(!(p.fleePlayer?.shooting?.entry===p.escapeBoarding.entry&&p.flee>0||
      p.stealBack?.entry===p.escapeBoarding.entry&&p.flee<=0)||p.retaliate>0||
      p.health<=0||p.collisionWait||!this.canApproachFleeVehicle(p)))this.cancelEscapeBoarding(p);

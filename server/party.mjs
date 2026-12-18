@@ -9,6 +9,7 @@ const HOST = process.env.PARTY_HOST || '0.0.0.0';
 const ROOM_CAPACITY = 4;
 const MAX_SAVE_LENGTH = 512 * 1024;
 const MAX_MESSAGE_LENGTH = 1100 * 1024;
+const MAX_WORLD_PEDS = 192;
 const DIST = resolve('dist');
 const MIME_TYPES = new Map([
   ['.html', 'text/html; charset=utf-8'], ['.js', 'text/javascript; charset=utf-8'],
@@ -110,7 +111,7 @@ function receive(client, chunk) {
 function handle(client, message) {
   if (message.type === 'create') {
     const code = newRoomCode();
-    rooms.set(code, { owner: client.id, members: new Map(), save: validSave(message.save) });
+    rooms.set(code, { owner: client.id, members: new Map(), save: validSave(message.save), world: [] });
     join(client, code, message.name);
     return;
   }
@@ -124,11 +125,19 @@ function handle(client, message) {
     return;
   }
   if (message.type === 'state' && client.room) {
-    const member = rooms.get(client.room)?.members.get(client.id);
+    const room=rooms.get(client.room),member = room?.members.get(client.id);
     const state = validState(message.state);
     if (!member || !state) return;
     member.state = state;
+    if(room.owner===client.id&&Array.isArray(message.world))room.world=validWorld(message.world);
     broadcast(client.room);
+    return;
+  }
+  if(message.type==='npc-hit'&&client.room){
+    const room=rooms.get(client.room),hit=validNpcHit(message.hit);
+    if(!room||room.owner===client.id||!hit)return;
+    const host=clients.get(room.owner);
+    if(host)send(host,{type:'npc-hit',from:client.id,hit});
     return;
   }
   if (message.type === 'save' && client.room) {
@@ -162,11 +171,23 @@ function validState(value) {
   return { x, y, z, heading, speed, sprinting:value.sprinting===true, walking:value.walking===true, grounded:value.grounded!==false, crouched:value.crouched===true };
 }
 
+function validNpcHit(value){
+  if(!value||!Number.isSafeInteger(value.id)||value.id<0||!Number.isFinite(value.damage)||value.damage<=0||value.damage>1000||!Number.isSafeInteger(value.weapon)||!value.direction||!Number.isFinite(value.direction.x)||!Number.isFinite(value.direction.z))return undefined;
+  return {id:value.id,damage:value.damage,weapon:value.weapon,direction:{x:Math.max(-1,Math.min(1,value.direction.x)),z:Math.max(-1,Math.min(1,value.direction.z))},...(Number.isSafeInteger(value.piece)?{piece:value.piece}:{})};
+}
+
+function validWorld(value){
+  return value.slice(0,MAX_WORLD_PEDS).filter(p=>p&&Number.isSafeInteger(p.id)&&p.id>=0&&
+    ((Number.isSafeInteger(p.model)&&p.model>=0)||(typeof p.model==='string'&&p.model.length<=48))&&
+    [p.x,p.y,p.z,p.heading,p.speed,p.health,p.armour].every(Number.isFinite)&&Math.abs(p.x)<=20000&&Math.abs(p.y)<=20000&&Math.abs(p.z)<=20000)
+    .map(p=>({id:p.id,model:p.model,x:p.x,y:p.y,z:p.z,heading:p.heading,speed:Math.max(-30,Math.min(30,p.speed)),health:Math.max(0,Math.min(1000,p.health)),armour:Math.max(0,Math.min(1000,p.armour)),down:p.down===true,reaction:typeof p.reaction==='string'?p.reaction.slice(0,48):undefined,officer:p.officer===true,...(Number.isSafeInteger(p.gang)&&p.gang>=0&&p.gang<10?{gang:p.gang}:{})}));
+}
+
 function broadcast(code) {
   const room = rooms.get(code);
   if (!room) return;
   const members = [...room.members.values()];
-  const packet = { type: 'room', members, hostId: room.owner };
+  const packet = { type: 'room', members, hostId: room.owner, world:room.world??[] };
   for (const member of members) {
     const client = clients.get(member.id);
     if (client) send(client, packet);

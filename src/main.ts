@@ -1533,7 +1533,12 @@ async function boot() {
       if(progressionRef.current)return progressionRef.current.receiveSharedSave(record);
       try{localStorage.setItem(PROGRESSION_SHARED_KEY,record);return true;}catch{return false;}
     },
-  },()=>render.nativeCharacter?.createNetworkReplica());
+  },()=>render.nativeCharacter?.createNetworkReplica(),{
+   setAuthority:host=>pedestrians?.setNetworkAuthority(host),
+   snapshot:()=>pedestrians?.networkSnapshot()??[],
+   applySnapshot:snapshot=>pedestrians?.applyNetworkSnapshot(snapshot),
+   applyNpcHit:hit=>pedestrians?.applyNetworkNpcHit(hit),
+  });
   const occupants=new VehicleOccupants(render.scene,new URL(`${import.meta.env.BASE_URL}play/world/`,location.href).href);
   const sirens=new SirenLights();
   const skids=new Skidmarks(render.scene);
@@ -2254,6 +2259,7 @@ async function boot() {
   const mouseSettings=readMouseSettings();
   // On a touch screen the drag's vertical look follows the touch settings' Invert look; the mouse's is hidden there.
   const touchScreen=wantsTouchControls();let touchSettings=readTouchSettings();
+  const desktopPreset=!touchScreen&&!navigator.webdriver?devicePreset(navigator as Navigator&{deviceMemory?:number}):undefined;
   // A phone that says it is weak starts at the port's preset for one (devicePreset), before its first frame; the measured
   // play (AutoQuality) may still step it down. Settings the player chose stay.
   if(touchScreen&&!touchSettings.qualityChosen&&touchSettings.effects==='high'&&!navigator.webdriver){
@@ -2264,7 +2270,14 @@ async function boot() {
   // and its Draw distance TheCamera's LOD distance multiplier (the port's MOB_DD); elsewhere the game draws at its default.
   // A touch screen draws a building's alpha in one pass, as the mobile ports' shaders do (setBuildingDualPass).
   setBuildingDualPass(!touchScreen);
-  const applyVisualEffects=()=>{setFxQuality(touchScreen?touchSettings.effects:'high');setDrawDistance(touchScreen?touchSettings.drawDistance:DRAW_DISTANCE_DEFAULT);setViewDistance(touchScreen&&touchSettings.effects==='low',touchSettings.drawDistance);CAR_REFLECTIONS.value=!touchScreen||touchSettings.carReflections;setRealTimeShadows(!touchScreen||touchSettings.shadows);};applyVisualEffects();
+  const applyVisualEffects=()=>{
+   const preset=desktopPreset?QUALITY_PRESETS[desktopPreset]:undefined;
+   const effects=touchScreen?touchSettings.effects:preset?.effects??'high';
+   const distance=touchScreen?touchSettings.drawDistance:preset?.drawDistance??DRAW_DISTANCE_DEFAULT;
+   setFxQuality(effects);setDrawDistance(distance);setViewDistance(effects==='low',distance);
+   CAR_REFLECTIONS.value=touchScreen?touchSettings.carReflections:preset?.carReflections??true;
+   setRealTimeShadows(touchScreen?touchSettings.shadows:preset?.shadows??true);
+  };applyVisualEffects();
   const lookInverted=()=>touchScreen?touchSettings.invertLook:mouseSettings.invertY;
   const applyMouseSettings=()=>{render.mouseYawScale=mouseYawScale(mouseSettings);render.mouseYSign=lookInverted()?-1:1;};applyMouseSettings();
   {const sens=hud.element.querySelector<HTMLInputElement>('#mouse-sens')!,invert=hud.element.querySelector<HTMLInputElement>('#mouse-invert')!;
@@ -4756,9 +4769,10 @@ async function boot() {
   // one that says it has 2 GB or less half that again.
   // It keeps fewer of the world's decoded chunks too, in the page and in the streaming worker: 24 MB each (16 at 2 GB or
   // less) against 64, about 85 MB less over a drive, for a third more chunks inflated again from Cache Storage.
-  const weakDevice=((navigator as Navigator&{deviceMemory?:number}).deviceMemory??8)<=2;
-  if(touch)setRetainedModels(weakDevice?16*1024*1024:32*1024*1024,true);
-  const worldChunkBudget=touch?(weakDevice?16:24)*1024*1024:undefined;
+  const deviceMemory=(navigator as Navigator&{deviceMemory?:number}).deviceMemory??8;
+  const weakDevice=deviceMemory<=2;
+  if(touch||desktopPreset)setRetainedModels(weakDevice?16*1024*1024:32*1024*1024,true);
+  const worldChunkBudget=touch||desktopPreset?(weakDevice?16:24)*1024*1024:undefined;
   if(worldChunkBudget!==undefined)setChunkCacheBudget(worldChunkBudget);
   // A touch screen's help is the iOS port's wording of it ("Tap ENTER to use this machine"), its own chunk, fetched beside
   // the touch controls.
@@ -8476,6 +8490,8 @@ async function boot() {
         if('followRegion' in data&&data.followRegion)follower=createTerrainFollower(data.followRegion as SceneRegion);
         if(population){
           pedestrians=new population.WorldPedestrians(sim,render.scene,new URL(`${import.meta.env.BASE_URL}play/world/`,location.href).href,()=>render.nativeCharacter,law);
+          if(party.isJoined)pedestrians.setNetworkAuthority(party.isHost);
+          pedestrians.onNetworkDamage=hit=>party.sendNpcHit(hit);
           if(pendingCheatRoster){
             void pedestrians.applyPopulationTheme(pendingCheatRoster);
             pendingCheatRoster=undefined;
