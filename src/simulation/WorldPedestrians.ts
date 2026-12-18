@@ -912,7 +912,7 @@ export class WorldPedestrians {
   try{this.damageCollider(p.collider.handle,hit.damage,hit.direction,'bullet',{weapon:hit.weapon,piece:hit.piece,byPlayer:true});}
   finally{this.applyingNetworkDamage=false;}
  }
- private createNetworkPed(row:{id:number;model:number|string;x:number;y:number;z:number;heading:number;officer?:boolean;gang?:number}):Pedestrian|undefined{
+ private createNetworkPed(row:{id:number;model:number|string;x:number;y:number;z:number;heading:number;speed:number;health:number;armour:number;down:boolean;reaction?:string;officer?:boolean;gang?:number}):Pedestrian|undefined{
   const catalog=this.catalog!;
   if(typeof row.model==='number'){
    const source=catalog.models[row.model],speeds=catalog.modelSpeeds[row.model],stats=catalog.modelStats[row.model];
