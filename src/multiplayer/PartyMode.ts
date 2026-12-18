@@ -1,7 +1,9 @@
 import * as THREE from 'three';
+import type { NativeCharacter } from '../render/NativeCharacter';
 
-type PlayerState = { x: number; y: number; z: number; heading: number };
+type PlayerState = { x: number; y: number; z: number; heading: number; speed: number; sprinting: boolean; walking: boolean; grounded: boolean; crouched: boolean };
 type RoomMember = { id: string; name: string; color: string; state: PlayerState };
+type RemoteActor = { root: THREE.Group; character?: NativeCharacter; position: THREE.Vector3; target: THREE.Vector3; heading: number; state: PlayerState; lastFrameAt: number };
 type PartyMessage =
   | { type: 'joined'; room: string; playerId: string; hostId: string; save?: string }
   | { type: 'room'; members: RoomMember[]; hostId: string }
@@ -10,12 +12,10 @@ type PartyMessage =
 
 type SharedSave = { read: () => string | undefined; write: (record: string) => boolean };
 
-const PLAYER_COLORS = ['#75d49a', '#f5bd4f', '#7db9ff'];
-
 /** Invite-only room presence and host-owned shared checkpoints for the browser game. */
 export class PartyMode {
   private socket?: WebSocket;
-  private readonly actors = new Map<string, { root: THREE.Group; target: THREE.Vector3; heading: number }>();
+  private readonly actors = new Map<string, RemoteActor>();
   private roomCode = '';
   private playerId = '';
   private lastSentAt = 0;
@@ -35,6 +35,7 @@ export class PartyMode {
     private readonly getLocalState: () => PlayerState,
     private readonly root: ParentNode = document,
     private readonly sharedSave?: SharedSave,
+    private readonly createReplica?: () => NativeCharacter | undefined,
   ) {
     this.roomReady = new Promise(resolve => { this.resolveRoomReady = resolve; });
     this.openButton = root.querySelector<HTMLButtonElement>('#party-open')!;
@@ -88,8 +89,28 @@ export class PartyMode {
       this.lastSentAt = now;
     }
     for (const actor of this.actors.values()) {
-      actor.root.position.lerp(actor.target, 0.25);
-      actor.root.rotation.y += angleDelta(actor.root.rotation.y, actor.heading) * 0.25;
+      const dt=Math.max(0,Math.min(0.05,(now-actor.lastFrameAt)/1000));
+      actor.lastFrameAt=now;
+      const blend=1-Math.exp(-dt*16);
+      actor.position.lerp(actor.target,blend);
+      actor.heading+=angleDelta(actor.heading,actor.state.heading)*blend;
+      if(!actor.character){
+        const replica=this.createReplica?.();
+        if(replica){
+          this.scene.remove(actor.root);
+          actor.character=replica;
+          actor.root=replica.root;
+          actor.root.name='Online CJ';
+          this.scene.add(actor.root);
+        }
+      }
+      if(actor.character){
+        const p={position:{x:actor.position.x,y:actor.position.y,z:actor.position.z},previous:{x:actor.position.x,y:actor.position.y,z:actor.position.z},heading:actor.heading,health:100,grounded:actor.state.grounded,crouched:actor.state.crouched,swimming:false,tilt:undefined};
+        const moving=actor.state.speed>0.15;
+        const pose={player:p} as Parameters<NativeCharacter['step']>[2];
+        actor.character.step(dt,{x:0,y:moving?1:0,sprint:actor.state.sprinting,walk:actor.state.walking,jump:false,cameraYaw:0},pose);
+        actor.character.update(pose,1);
+      }
     }
   }
 
@@ -183,25 +204,16 @@ export class PartyMode {
     let actor = this.actors.get(member.id);
     if (!actor) {
       const root = new THREE.Group();
-      const color = member.color || PLAYER_COLORS[0];
-      const body = new THREE.Mesh(
-        new THREE.CapsuleGeometry(0.32, 0.72, 4, 8),
-        new THREE.MeshStandardMaterial({ color, emissive: color, emissiveIntensity: 0.12 }),
-      );
-      body.position.y = 0.9;
-      body.castShadow = false;
-      body.receiveShadow = false;
-      const marker = new THREE.Mesh(new THREE.SphereGeometry(0.12, 8, 6), new THREE.MeshBasicMaterial({ color: '#ffffff' }));
-      marker.position.set(0, 1.78, 0);
-      root.add(body, marker);
-      root.name = `Online player ${member.name}`;
+      root.visible=false;
+      root.name = `Online CJ (${member.name})`;
       root.position.set(member.state.x, member.state.y, member.state.z);
       this.scene.add(root);
-      actor = { root, target: new THREE.Vector3(member.state.x, member.state.y, member.state.z), heading: member.state.heading };
+      actor = { root, position:new THREE.Vector3(member.state.x,member.state.y,member.state.z), target: new THREE.Vector3(member.state.x, member.state.y, member.state.z), heading: member.state.heading, state:member.state, lastFrameAt:performance.now() };
       this.actors.set(member.id, actor);
     }
     actor.target.set(member.state.x, member.state.y, member.state.z);
-    actor.heading = member.state.heading;
+    actor.state=member.state;
+    if(!actor.character)actor.heading=member.state.heading;
   }
 
   private playerName(): string {
@@ -223,7 +235,10 @@ export class PartyMode {
   }
 
   private clearActors(): void {
-    for (const actor of this.actors.values()) this.removeActor(actor.root);
+    for (const actor of this.actors.values()) {
+      if(actor.character)actor.character.dispose();
+      else this.removeActor(actor.root);
+    }
     this.actors.clear();
   }
 

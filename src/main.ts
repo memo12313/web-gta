@@ -1514,7 +1514,9 @@ async function boot() {
   let roadSurfaces:Awaited<ReturnType<typeof import('./assets/worldRoadMaterials').loadWorldRoadMaterials>>|undefined;
   const render = new GameRenderer(canvas, sim);
   const progressionRef:{current?:Progression}={};
-  const party = new PartyMode(render.scene, () => ({ ...sim.player.position, heading: sim.player.heading }), app, {
+  const party = new PartyMode(render.scene, () => ({ ...sim.player.position, heading: sim.player.heading, speed:sim.player.speed,
+    sprinting:sim.player.sprintInputHeld&&sim.player.speed>5, walking:sim.player.speed>0.1&&sim.player.speed<2.6,
+    grounded:sim.player.grounded, crouched:sim.player.crouched }), app, {
     read:()=>{
       if(progressionRef.current)return progressionRef.current.getShareableSave();
       try{
@@ -1531,7 +1533,7 @@ async function boot() {
       if(progressionRef.current)return progressionRef.current.receiveSharedSave(record);
       try{localStorage.setItem(PROGRESSION_SHARED_KEY,record);return true;}catch{return false;}
     },
-  });
+  },()=>render.nativeCharacter?.createNetworkReplica());
   const occupants=new VehicleOccupants(render.scene,new URL(`${import.meta.env.BASE_URL}play/world/`,location.href).href);
   const sirens=new SirenLights();
   const skids=new Skidmarks(render.scene);
@@ -5987,6 +5989,10 @@ async function boot() {
         const refusal=sim.toggleCrouch();
         if(refusal&&!hud.messageShowing)hud.message(refusal,1800);
        }else if(sim.player.crouched&&!duck.rolling&&!duckable())sim.setCrouched(false);
+      if(input.consume('KeyP')){
+        if(document.pointerLockElement===canvas){overlayReleasedLock=true;document.exitPointerLock();}
+        else canvas.requestPointerLock()?.catch(()=>hud.message('Pointer lock unavailable. Drag to look.'));
+      }
       if (input.consume('KeyL')) canvas.requestPointerLock()?.catch(() => hud.message('Pointer lock unavailable. Drag to look.'));
       // CTimer::SetTimeScale(0.3) while a unique stunt jump plays.
       const tSteps=performance.now(),populationBefore=frameProfile.population;

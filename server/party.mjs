@@ -158,7 +158,8 @@ function validState(value) {
   if (!value || !['x', 'y', 'z', 'heading'].every(key => Number.isFinite(value[key]))) return undefined;
   const { x, y, z, heading } = value;
   if (Math.abs(x) > 20000 || Math.abs(y) > 20000 || Math.abs(z) > 20000 || Math.abs(heading) > 100) return undefined;
-  return { x, y, z, heading };
+  const speed=Number.isFinite(value.speed)?Math.max(0,Math.min(30,value.speed)):0;
+  return { x, y, z, heading, speed, sprinting:value.sprinting===true, walking:value.walking===true, grounded:value.grounded!==false, crouched:value.crouched===true };
 }
 
 function broadcast(code) {
