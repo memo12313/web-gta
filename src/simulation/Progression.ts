@@ -441,15 +441,15 @@ export class Progression {
   }catch{return undefined;}
  }
  /** Return the group's last checkpoint, or this player's saved checkpoint when starting a new room. */
- getShareableSave(){
+ getShareableSave():string|undefined{
   const storage=this.storage;if(!storage)return undefined;
   try{
    if(this.activeSlot!==SHARED_CHECKPOINT_SLOT&&(this.hadSave||this.savedLocation)){
     const record=storage.getItem(checkpointKey(this.activeSlot)),data=readSave(record);
-    if(data&&validCheckpointLocation(data.savedLocation))return record??undefined;
+    if(data&&validCheckpointLocation(data.savedLocation)&&typeof record==='string')return record;
    }
    const shared=storage.getItem(PROGRESSION_SHARED_KEY),sharedData=readSave(shared);
-   if(sharedData&&validCheckpointLocation(sharedData.savedLocation))return shared;
+   if(sharedData&&validCheckpointLocation(sharedData.savedLocation)&&typeof shared==='string')return shared;
    return undefined;
   }catch{return undefined;}
  }
