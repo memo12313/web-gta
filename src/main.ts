@@ -1520,10 +1520,11 @@ async function boot() {
       try{
         const url=new URL(location.href),slot=readCheckpointSlot(url.searchParams.get('load-slot'))??1;
         const key=slot===1?PROGRESSION_STORAGE_KEY:`${PROGRESSION_STORAGE_KEY}.slot${slot}`;
-        const shared=localStorage.getItem(PROGRESSION_SHARED_KEY);
-        if(shared!==null)return shared;
-        const personal=localStorage.getItem(key);
-        return personal===null?undefined:personal;
+        const readStored=(storageKey:string):string|undefined=>{
+          const value=localStorage.getItem(storageKey);
+          return typeof value==='string'?value:undefined;
+        };
+        return readStored(PROGRESSION_SHARED_KEY)??readStored(key);
       }catch{return undefined;}
     },
     write:record=>{
