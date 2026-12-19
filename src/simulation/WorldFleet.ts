@@ -659,7 +659,7 @@ export class WorldFleet {
    if(this.networkHost||this.disposed||!this.networkWanted.has(row.id))return;
    const assets=await loadFixedWorldCar(catalog,{modelId:row.modelId,primaryColor:-1,secondaryColor:-1,plateRegion:nativeWeatherRegion(this.sim.player.position.x,-this.sim.player.position.z),raining:this.raining?.()??false,playerColours:this.playerColours()});
    if(this.networkHost||this.disposed||!this.networkWanted.has(row.id))return;
-   if(Array.isArray(row.colors)&&row.colors.length===4&&row.colors.every(color=>Array.isArray(color)&&color.length===3&&color.every(Number.isFinite)))assets.colors=row.colors.map(color=>[...color]) as typeof assets.colors;
+   if(Array.isArray(row.colors)&&row.colors.length===4&&row.colors.every(color=>Array.isArray(color)&&color.length===3&&color.every(Number.isFinite)))assets.colors=row.colors.map(color=>[...color]) as unknown as NonNullable<typeof assets.colors>;
    const p=row.position,q=row.rotation,heading=Math.atan2(2*(q.w*q.y+q.x*q.z),1-2*(q.y*q.y+q.z*q.z));
    const car=new WorldCar(this.sim,this.scene,assets,p,this.road,heading);car.networkId=row.id;car.networkReplica=true;this.trackCar(car);
    car.car.body.setRotation(q,true);car.car.body.setBodyType(RAPIER.RigidBodyType.KinematicPositionBased,true);this.applyNetworkCarState(car,row);
@@ -671,10 +671,14 @@ export class WorldFleet {
   if(body.bodyType()!==RAPIER.RigidBodyType.KinematicPositionBased)body.setBodyType(RAPIER.RigidBodyType.KinematicPositionBased,true);
   body.setEnabled(true);body.setTranslation(p,true);body.setRotation(q,true);body.setLinvel(row.velocity,false);body.setAngvel(row.angularVelocity,false);
   const damage=car.damageState,damageChanged=car.health!==row.health||car.wrecked!==row.wrecked||row.damage.panels.some((v,i)=>damage.panels[i]!==v)||row.damage.doors.some((v,i)=>damage.doors[i]!==v)||row.damage.wheels.some((v,i)=>damage.wheels[i]!==v);
-  if(damageChanged)car.applyNetworkDamageState(row.damage);
+  if(damageChanged)car.applyNetworkDamageState({health:row.health,wrecked:row.wrecked,...row.damage});
   car.networkReplica=true;car.networkId=row.id;
   car.onNetworkDamage=hit=>this.onNetworkCarDamage?.(row.id,hit);
-  if(row.colors.length===4&&row.colors.every((color,i)=>color.length===3&&color.some((v,j)=>car.assets.colors[i][j]!==v))){car.assets.colors=row.colors.map(color=>[...color]) as typeof car.assets.colors;car.car.setColors(car.assets.colors);}
+  const currentColors=car.assets.colors;
+  if(row.colors.length===4&&row.colors.every((color,i)=>color.length===3&&color.some((v,j)=>currentColors?.[i][j]!==v))){
+   const colors=row.colors.map(color=>[...color]) as unknown as NonNullable<typeof car.assets.colors>;
+   car.assets.colors=colors;car.car.setColors(colors);
+  }
  }
  private nextCheck=0;
  private catalog?:Awaited<ReturnType<typeof openStaticWorldVehicles>>;
