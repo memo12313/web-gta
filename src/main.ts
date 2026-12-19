@@ -1514,9 +1514,13 @@ async function boot() {
   let roadSurfaces:Awaited<ReturnType<typeof import('./assets/worldRoadMaterials').loadWorldRoadMaterials>>|undefined;
   const render = new GameRenderer(canvas, sim);
   const progressionRef:{current?:Progression}={};
-  const party = new PartyMode(render.scene, () => ({ ...sim.player.position, heading: sim.player.heading, speed:sim.player.speed,
+  const party = new PartyMode(render.scene, () => {
+   const networkCar=fleet?.occupied;
+   return { ...sim.player.position, heading: sim.player.heading, speed:sim.player.speed,
     sprinting:sim.player.sprintInputHeld&&sim.player.speed>5, walking:sim.player.speed>0.1&&sim.player.speed<2.6,
-    grounded:sim.player.grounded, crouched:sim.player.crouched }), app, {
+    grounded:sim.player.grounded, crouched:sim.player.crouched,
+    vehicleId:networkCar?.networkId,vehicleControls:networkCar?.networkId?networkCar.networkControlState():undefined };
+  }, app, {
     read:()=>{
       if(progressionRef.current)return progressionRef.current.getShareableSave();
       try{
@@ -1534,10 +1538,18 @@ async function boot() {
       try{localStorage.setItem(PROGRESSION_SHARED_KEY,record);return true;}catch{return false;}
     },
   },()=>render.nativeCharacter?.createNetworkReplica(),{
-   setAuthority:host=>pedestrians?.setNetworkAuthority(host),
-   snapshot:()=>pedestrians?.networkSnapshot()??[],
-   applySnapshot:snapshot=>pedestrians?.applyNetworkSnapshot(snapshot),
+   setAuthority:host=>{pedestrians?.setNetworkAuthority(host);fleet?.setNetworkAuthority(host);},
+   snapshot:()=>({peds:pedestrians?.networkSnapshot()??[],cars:fleet?.networkSnapshot()??[]}),
+   applySnapshot:snapshot=>{
+    if(Array.isArray(snapshot)){pedestrians?.applyNetworkSnapshot(snapshot);return;}
+    if(snapshot&&typeof snapshot==='object'){
+     const shared=snapshot as {peds?:unknown;cars?:unknown};
+     pedestrians?.applyNetworkSnapshot(shared.peds);fleet?.applyNetworkSnapshot(shared.cars);
+    }
+   },
    applyNpcHit:hit=>pedestrians?.applyNetworkNpcHit(hit),
+   applyCarHit:(id,hit)=>fleet?.applyNetworkCarHit(id,hit),
+   applyDrivers:members=>fleet?.applyNetworkDrivers(members),
   });
   const occupants=new VehicleOccupants(render.scene,new URL(`${import.meta.env.BASE_URL}play/world/`,location.href).href);
   const sirens=new SirenLights();
@@ -2213,7 +2225,11 @@ async function boot() {
   // Opening the title never resumes slot 1 implicitly. The title's clean
   // session can enter the prologue without downloading the whole page again.
   await party.waitForInitialJoin();
-  const progression=new Progression(weapons.inventory,sim,progressStorage,freshGame||campaign&&loadSlot===undefined,campaign,loadSlot,()=>party.isHost);
+  let sessionLoadSlot=loadSlot;
+  if(!freshGame&&sessionLoadSlot===undefined&&party.isJoined&&!party.isHost){
+    try{if(progressStorage?.getItem(PROGRESSION_SHARED_KEY))sessionLoadSlot=9;}catch{/* A blocked store keeps the clean start. */}
+  }
+  const progression=new Progression(weapons.inventory,sim,progressStorage,freshGame||campaign&&sessionLoadSlot===undefined,campaign,sessionLoadSlot,()=>party.isHost);
   progressionRef.current=progression;
   progression.onSaved=(record,slot)=>{
     if(!party.isHost)return;
@@ -8490,7 +8506,7 @@ async function boot() {
         if('followRegion' in data&&data.followRegion)follower=createTerrainFollower(data.followRegion as SceneRegion);
         if(population){
           pedestrians=new population.WorldPedestrians(sim,render.scene,new URL(`${import.meta.env.BASE_URL}play/world/`,location.href).href,()=>render.nativeCharacter,law);
-          if(party.isJoined)pedestrians.setNetworkAuthority(party.isHost);
+            if(party.isJoined)pedestrians.setNetworkAuthority(party.isHost);
           pedestrians.onNetworkDamage=hit=>party.sendNpcHit(hit);
           if(pendingCheatRoster){
             void pedestrians.applyPopulationTheme(pendingCheatRoster);
@@ -8798,7 +8814,7 @@ async function boot() {
             WorldPlane.windDir=WorldCar.hovercraftWindDir=()=>weatherStarted?weather.windDir:{x:0,y:0,z:0};
             worldCar=new WorldCar(sim,render.scene,assets,{x,y:80-hit.timeOfImpact+1,z},road);worldCar.driverless=true;
             worldCar.waterLevel=(x,y,z,touching,normal)=>render.lighting.water.levels?.level(x,y,z,touching,normal);
-            fleet=new WorldFleet(sim,render.scene,road,worldCar,new URL(`${import.meta.env.BASE_URL}play/world/`,location.href).href);fleet.waterLevel=(x,y,z,touching,normal)=>render.lighting.water.levels?.level(x,y,z,touching,normal);fleet.outside=()=>render.lighting.area===0;fleet.sphereVisible=(x,y,z)=>new Frustum().setFromProjectionMatrix(new Matrix4().multiplyMatrices(render.camera.projectionMatrix,render.camera.matrixWorldInverse)).containsPoint(new Vector3(x,y,z));fleet.setGenerators(worldGenerators);if(worldZones)fleet.setZones(worldZones);fleet.onImpound=car=>impoundCar?.(car);
+            fleet=new WorldFleet(sim,render.scene,road,worldCar,new URL(`${import.meta.env.BASE_URL}play/world/`,location.href).href);fleet.waterLevel=(x,y,z,touching,normal)=>render.lighting.water.levels?.level(x,y,z,touching,normal);fleet.outside=()=>render.lighting.area===0;fleet.sphereVisible=(x,y,z)=>new Frustum().setFromProjectionMatrix(new Matrix4().multiplyMatrices(render.camera.projectionMatrix,render.camera.matrixWorldInverse)).containsPoint(new Vector3(x,y,z));fleet.setGenerators(worldGenerators);if(worldZones)fleet.setZones(worldZones);fleet.onImpound=car=>impoundCar?.(car);fleet.onNetworkCarDamage=(id,hit)=>party.sendCarHit(id,hit);if(party.isJoined)fleet.setNetworkAuthority(party.isHost);
             // A mission can deliver a closer ride between prompt searches.
             // Refresh at the next draw, preserving the icon until then for a tap already in flight.
             if(touch)fleet.onVehicleAdded=vehicle=>{if(vehicle.distance()<ENTRY_RANGE)nextEntrySearchMs=0;};
@@ -11621,7 +11637,7 @@ async function boot() {
         sceneChannel?.postMessage({ type: 'installed' });
       } catch (error) { localLighting.setModifiers([]); importedScene?.dispose(); importedScene = undefined; hud.menuMessage(error instanceof Error ? error.message : 'Scene installation failed.'); }
       finally { installingScene = false; menuSettled(); }
-      if(campaign&&(freshGame||loadSlot!==undefined)&&alive&&importedScene){
+      if(campaign&&(freshGame||sessionLoadSlot!==undefined)&&alive&&importedScene){
         if(freshGame||checkpoint)play();
         else hud.menuMessage('That saved game is unavailable. Select another slot.');
       }

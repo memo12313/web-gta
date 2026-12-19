@@ -1,19 +1,22 @@
 import * as THREE from 'three';
 import type { NativeCharacter } from '../render/NativeCharacter';
 
-type PlayerState = { x: number; y: number; z: number; heading: number; speed: number; sprinting: boolean; walking: boolean; grounded: boolean; crouched: boolean };
+type VehicleControls={steering:number;throttle:number;brake:number;handbrake:boolean};
+type PlayerState = { x: number; y: number; z: number; heading: number; speed: number; sprinting: boolean; walking: boolean; grounded: boolean; crouched: boolean; vehicleId?:string; vehicleControls?:VehicleControls };
 type RoomMember = { id: string; name: string; color: string; state: PlayerState };
 type RemoteActor = { root: THREE.Group; character?: NativeCharacter; position: THREE.Vector3; target: THREE.Vector3; heading: number; state: PlayerState; lastFrameAt: number };
 export type PartyNpcHit = { id:number; damage:number; weapon:number; direction:{x:number;z:number}; piece?:number };
+export type PartyCarHit={amount:number;piece?:number;explosive:boolean;direction?:{x:number;y:number;z:number};kind?:'bullet'|'melee'|'fire';weapon?:number;byPlayer?:boolean;point?:{x:number;y:number;z:number}};
 type PartyMessage =
   | { type: 'joined'; room: string; playerId: string; hostId: string; save?: string }
   | { type: 'room'; members: RoomMember[]; hostId: string; world?: unknown }
   | { type: 'npc-hit'; from: string; hit: PartyNpcHit }
+  | { type: 'car-hit'; from:string; id:string; hit:PartyCarHit }
   | { type: 'shared-save'; save: string; from: string }
   | { type: 'error'; message: string };
 
 type SharedSave = { read: () => string | undefined; write: (record: string) => boolean };
-type WorldSync = { setAuthority?:(host:boolean)=>void; snapshot?:()=>unknown; applySnapshot?:(snapshot:unknown)=>void; applyNpcHit?:(hit:PartyNpcHit)=>void };
+type WorldSync = { setAuthority?:(host:boolean)=>void; snapshot?:()=>unknown; applySnapshot?:(snapshot:unknown)=>void; applyNpcHit?:(hit:PartyNpcHit)=>void; applyCarHit?:(id:string,hit:PartyCarHit)=>void; applyDrivers?:(members:readonly RoomMember[])=>void };
 
 /** Invite-only room presence and host-owned shared checkpoints for the browser game. */
 export class PartyMode {
@@ -125,6 +128,11 @@ export class PartyMode {
     this.socket.send(JSON.stringify({type:'npc-hit',hit}));
   }
 
+  sendCarHit(id:string,hit:PartyCarHit):void {
+    if(this.host||this.socket?.readyState!==WebSocket.OPEN||!/^car-\d+$/.test(id))return;
+    this.socket.send(JSON.stringify({type:'car-hit',id,hit}));
+  }
+
   dispose(): void {
     this.socket?.close();
     this.clearActors();
@@ -160,6 +168,7 @@ export class PartyMode {
       this.setStatus(this.roomCode ? 'Disconnected from the room.' : 'Connection closed. Check the party server address.');
       this.roomCode = '';
       this.host = false;
+      this.worldSync?.setAuthority?.(true);
       this.resolveRoomReady();
     });
   }
@@ -171,6 +180,10 @@ export class PartyMode {
     if (message.type === 'error') { this.setStatus(message.message); this.resolveRoomReady(); return; }
     if(message.type==='npc-hit'){
       if(this.host&&message.from!==this.playerId)this.worldSync?.applyNpcHit?.(message.hit);
+      return;
+    }
+    if(message.type==='car-hit'){
+      if(this.host&&message.from!==this.playerId)this.worldSync?.applyCarHit?.(message.id,message.hit);
       return;
     }
     if (message.type === 'joined') {
@@ -189,7 +202,7 @@ export class PartyMode {
       this.setStatus(this.host
         ? `Room ${message.room} is open. Save at a safehouse to share the checkpoint with everyone.`
         : message.save
-          ? 'Shared checkpoint received. Choose Load Game → Shared room save to continue from it.'
+          ? this.autoJoining?'Shared checkpoint received. The campaign will start from the room save.':'Shared checkpoint received. Reload and choose Load Game → Shared room save to apply it.'
           : `Room ${message.room} joined. Waiting for the host's first shared checkpoint.`);
       this.resolveRoomReady();
       return;
@@ -207,6 +220,7 @@ export class PartyMode {
     if (message.type === 'room') {
       this.host = message.hostId === this.playerId;
       this.worldSync?.setAuthority?.(this.host);
+      if(this.host)this.worldSync?.applyDrivers?.(message.members.filter(member=>member.id!==this.playerId));
       const members = message.members.filter(member => member.id !== this.playerId);
       if(!this.host&&message.world!==undefined)this.worldSync?.applySnapshot?.(message.world);
       const present = new Set(members.map(member => member.id));

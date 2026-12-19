@@ -9,7 +9,8 @@ const HOST = process.env.PARTY_HOST || '0.0.0.0';
 const ROOM_CAPACITY = 4;
 const MAX_SAVE_LENGTH = 512 * 1024;
 const MAX_MESSAGE_LENGTH = 1100 * 1024;
-const MAX_WORLD_PEDS = 192;
+const MAX_WORLD_PEDS = 64;
+const MAX_WORLD_CARS = 16;
 const DIST = resolve('dist');
 const MIME_TYPES = new Map([
   ['.html', 'text/html; charset=utf-8'], ['.js', 'text/javascript; charset=utf-8'],
@@ -111,7 +112,7 @@ function receive(client, chunk) {
 function handle(client, message) {
   if (message.type === 'create') {
     const code = newRoomCode();
-    rooms.set(code, { owner: client.id, members: new Map(), save: validSave(message.save), world: [] });
+    rooms.set(code, { owner: client.id, members: new Map(), save: validSave(message.save), world: { peds: [], cars: [] } });
     join(client, code, message.name);
     return;
   }
@@ -138,6 +139,13 @@ function handle(client, message) {
     if(!room||room.owner===client.id||!hit)return;
     const host=clients.get(room.owner);
     if(host)send(host,{type:'npc-hit',from:client.id,hit});
+    return;
+  }
+  if(message.type==='car-hit'&&client.room){
+    const room=rooms.get(client.room),hit=validCarHit(message.hit),id=typeof message.id==='string'&&/^car-\d+$/.test(message.id)?message.id:undefined;
+    if(!room||room.owner===client.id||!hit||!id)return;
+    const host=clients.get(room.owner);
+    if(host)send(host,{type:'car-hit',from:client.id,id,hit});
     return;
   }
   if (message.type === 'save' && client.room) {
@@ -168,7 +176,13 @@ function validState(value) {
   const { x, y, z, heading } = value;
   if (Math.abs(x) > 20000 || Math.abs(y) > 20000 || Math.abs(z) > 20000 || Math.abs(heading) > 100) return undefined;
   const speed=Number.isFinite(value.speed)?Math.max(0,Math.min(30,value.speed)):0;
-  return { x, y, z, heading, speed, sprinting:value.sprinting===true, walking:value.walking===true, grounded:value.grounded!==false, crouched:value.crouched===true };
+  const vehicleId=typeof value.vehicleId==='string'&&/^[a-z0-9:_-]{1,48}$/i.test(value.vehicleId)?value.vehicleId:undefined;
+  const controls=value.vehicleControls;
+  const vehicleControls=vehicleId&&controls&&[controls.steering,controls.throttle,controls.brake].every(Number.isFinite)?{
+    steering:Math.max(-1,Math.min(1,controls.steering)),throttle:Math.max(0,Math.min(1,controls.throttle)),brake:Math.max(0,Math.min(1,controls.brake)),handbrake:controls.handbrake===true,
+  }:undefined;
+  return { x, y, z, heading, speed, sprinting:value.sprinting===true, walking:value.walking===true, grounded:value.grounded!==false, crouched:value.crouched===true,
+    ...(vehicleId&&vehicleControls?{vehicleId,vehicleControls}:{}) };
 }
 
 function validNpcHit(value){
@@ -176,11 +190,34 @@ function validNpcHit(value){
   return {id:value.id,damage:value.damage,weapon:value.weapon,direction:{x:Math.max(-1,Math.min(1,value.direction.x)),z:Math.max(-1,Math.min(1,value.direction.z))},...(Number.isSafeInteger(value.piece)?{piece:value.piece}:{})};
 }
 
+function validCarHit(value){
+  const vector=v=>v&&[v.x,v.y,v.z].every(Number.isFinite)&&[v.x,v.y,v.z].every(n=>Math.abs(n)<=20000)?{x:v.x,y:v.y,z:v.z}:undefined;
+  if(!value||!Number.isFinite(value.amount)||value.amount<=0||value.amount>1000||typeof value.explosive!=='boolean')return undefined;
+  if(value.piece!==undefined&&(!Number.isSafeInteger(value.piece)||value.piece<0||value.piece>65535))return undefined;
+  if(value.weapon!==undefined&&(!Number.isSafeInteger(value.weapon)||value.weapon<0||value.weapon>255))return undefined;
+  if(value.kind!==undefined&&!['bullet','melee','fire'].includes(value.kind))return undefined;
+  const direction=value.direction===undefined?undefined:vector(value.direction),point=value.point===undefined?undefined:vector(value.point);
+  if(value.direction!==undefined&&!direction||value.point!==undefined&&!point)return undefined;
+  return {amount:value.amount,explosive:value.explosive,...(value.piece!==undefined?{piece:value.piece}:{}),...(direction?{direction}:{}),...(point?{point}:{}),...(value.weapon!==undefined?{weapon:value.weapon}:{}),...(value.kind?{kind:value.kind}:{}),byPlayer:value.byPlayer===true};
+}
+
 function validWorld(value){
-  return value.slice(0,MAX_WORLD_PEDS).filter(p=>p&&Number.isSafeInteger(p.id)&&p.id>=0&&
+  const peds=Array.isArray(value)?value:value?.peds,cars=Array.isArray(value?.cars)?value.cars:[];
+  const validPeds=Array.isArray(peds)?peds.slice(0,MAX_WORLD_PEDS).filter(p=>p&&Number.isSafeInteger(p.id)&&p.id>=0&&
     ((Number.isSafeInteger(p.model)&&p.model>=0)||(typeof p.model==='string'&&p.model.length<=48))&&
     [p.x,p.y,p.z,p.heading,p.speed,p.health,p.armour].every(Number.isFinite)&&Math.abs(p.x)<=20000&&Math.abs(p.y)<=20000&&Math.abs(p.z)<=20000)
-    .map(p=>({id:p.id,model:p.model,x:p.x,y:p.y,z:p.z,heading:p.heading,speed:Math.max(-30,Math.min(30,p.speed)),health:Math.max(0,Math.min(1000,p.health)),armour:Math.max(0,Math.min(1000,p.armour)),down:p.down===true,reaction:typeof p.reaction==='string'?p.reaction.slice(0,48):undefined,officer:p.officer===true,...(Number.isSafeInteger(p.gang)&&p.gang>=0&&p.gang<10?{gang:p.gang}:{})}));
+    .map(p=>({id:p.id,model:p.model,x:p.x,y:p.y,z:p.z,heading:p.heading,speed:Math.max(-30,Math.min(30,p.speed)),health:Math.max(0,Math.min(1000,p.health)),armour:Math.max(0,Math.min(1000,p.armour)),down:p.down===true,reaction:typeof p.reaction==='string'?p.reaction.slice(0,48):undefined,officer:p.officer===true,...(Number.isSafeInteger(p.gang)&&p.gang>=0&&p.gang<10?{gang:p.gang}:{})})):[];
+  const validCars=Array.isArray(cars)?cars.slice(0,MAX_WORLD_CARS).filter(c=>c&&typeof c.id==='string'&&/^[a-z0-9:_-]{1,48}$/i.test(c.id)&&Number.isSafeInteger(c.modelId)&&c.modelId>=0&&c.modelId<=2000&&
+    c.position&&[c.position.x,c.position.y,c.position.z].every(Number.isFinite)&&[c.position.x,c.position.y,c.position.z].every(v=>Math.abs(v)<=20000)&&
+    c.rotation&&[c.rotation.x,c.rotation.y,c.rotation.z,c.rotation.w].every(Number.isFinite)&&c.velocity&&[c.velocity.x,c.velocity.y,c.velocity.z].every(Number.isFinite)&&
+    c.angularVelocity&&[c.angularVelocity.x,c.angularVelocity.y,c.angularVelocity.z].every(Number.isFinite)&&Number.isFinite(c.health)&&typeof c.wrecked==='boolean'&&
+    c.damage&&Array.isArray(c.damage.panels)&&Array.isArray(c.damage.doors)&&Array.isArray(c.damage.wheels)&&[...c.damage.panels,...c.damage.doors,...c.damage.wheels].every(Number.isSafeInteger)&&
+    Array.isArray(c.colors)&&c.colors.length===4&&c.colors.every(color=>Array.isArray(color)&&color.length===3&&color.every(v=>Number.isFinite(v)&&v>=0&&v<=255)))
+   .map(c=>({id:c.id,modelId:c.modelId,position:{x:c.position.x,y:c.position.y,z:c.position.z},rotation:{x:c.rotation.x,y:c.rotation.y,z:c.rotation.z,w:c.rotation.w},
+    velocity:{x:Math.max(-100,Math.min(100,c.velocity.x)),y:Math.max(-100,Math.min(100,c.velocity.y)),z:Math.max(-100,Math.min(100,c.velocity.z))},
+    angularVelocity:{x:Math.max(-100,Math.min(100,c.angularVelocity.x)),y:Math.max(-100,Math.min(100,c.angularVelocity.y)),z:Math.max(-100,Math.min(100,c.angularVelocity.z))},
+    health:Math.max(0,Math.min(1000,c.health)),wrecked:c.wrecked,damage:{panels:c.damage.panels.slice(0,7),doors:c.damage.doors.slice(0,6),wheels:c.damage.wheels.slice(0,4)},colors:c.colors.map(color=>color.map(v=>Math.max(0,Math.min(255,v))))})):[];
+  return {peds:validPeds,cars:validCars};
 }
 
 function broadcast(code) {

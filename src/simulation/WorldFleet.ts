@@ -58,6 +58,7 @@ import {PED_BOUND_RADIUS} from '../ped/nativePedScanner';
 import {repeatSectorSearch,type ObjectSectorBounds} from './nativeObjectSearch';
 
 type FleetVehicle=WorldCar|WorldBike|WorldBoat|WorldPlane|WorldTrain;
+type NetworkCarState={id:string;modelId:number;position:{x:number;y:number;z:number};rotation:{x:number;y:number;z:number;w:number};velocity:{x:number;y:number;z:number};angularVelocity:{x:number;y:number;z:number};health:number;wrecked:boolean;damage:{panels:number[];doors:number[];wheels:number[]};colors:number[][]};
 export interface RoadblockClearance {
  keepVehicle:(vehicle:FleetVehicle)=>boolean;
  temporaryObjects?:()=>Iterable<{bodyHandle:number;position:RAPIER.Vector;radius:number;sectorBounds?:ObjectSectorBounds;remove:()=>void}>;
@@ -110,6 +111,7 @@ function inGeneratorRange(focus:{x:number;y:number;z:number},x:number,y:number,z
  * and fitted with the record's door lock and alarm chances. */
 export class WorldFleet {
  onVehicleAdded?:(vehicle:WorldCar|WorldBike|WorldBoat|WorldPlane)=>void;
+ onNetworkCarDamage?:(id:string,hit:{amount:number;piece?:number;explosive:boolean;direction?:{x:number;y:number;z:number};kind?:'bullet'|'melee'|'fire';weapon?:number;byPlayer?:boolean;point?:{x:number;y:number;z:number}})=>void;
  private readonly vehicleAdded=(vehicle:WorldCar|WorldBike|WorldBoat|WorldPlane)=>this.onVehicleAdded?.(vehicle);
  private readonly carPool=new VehiclePool<WorldCar>(this.vehicleAdded);
  readonly cars:Set<WorldCar>=this.carPool;
@@ -599,6 +601,81 @@ export class WorldFleet {
  /** Generators whose spawn is still loading. */
  private get busy(){return this.pendingGenerators.size>0;}
  private disposed=false;
+ private networked=false;
+ private networkHost=false;
+ private readonly networkReplicaLoads=new Map<string,Promise<void>>();
+ private networkWanted=new Set<string>();
+ setNetworkAuthority(host:boolean){
+  const changed=!this.networked||this.networkHost!==host;this.networked=true;this.networkHost=host;if(!changed)return;
+  if(host){this.networkWanted.clear();for(const car of this.cars){if(car.networkReplica)car.car.body.setBodyType(RAPIER.RigidBodyType.Dynamic,true);car.networkReplica=false;car.networkDriver=undefined;if(car.networkId?.startsWith('car-'))car.networkId=undefined;}return;}
+  for(const car of [...this.cars])if(!car.networkReplica&&!car.missionCar&&!car.occupied)this.removeVehicle(car);
+ }
+ networkSnapshot():NetworkCarState[]{
+  if(!this.networkHost)return [];
+  const p=this.sim.player.position;
+  return [...this.cars].filter(car=>!car.disposed&&Math.hypot(car.car.body.translation().x-p.x,car.car.body.translation().z-p.z)<150)
+   .sort((a,b)=>a.distance()-b.distance()).slice(0,16).map(car=>{
+    const body=car.car.body,q=body.rotation();car.networkId??=`car-${body.handle}`;
+    return {id:car.networkId,modelId:car.modelId,position:{...body.translation()},rotation:{x:q.x,y:q.y,z:q.z,w:q.w},velocity:{...body.linvel()},angularVelocity:{...body.angvel()},health:car.health,wrecked:car.wrecked,
+     damage:{panels:[...car.damageState.panels],doors:[...car.damageState.doors],wheels:[...car.damageState.wheels]},colors:(car.assets.colors??[]).map(row=>[...row])};
+   });
+ }
+ applyNetworkSnapshot(value:unknown){
+  if(this.networkHost||!Array.isArray(value))return;
+  const rows=value.filter((row):row is NetworkCarState=>!!row&&typeof row.id==='string'&&row.id.length<=48&&Number.isSafeInteger(row.modelId)&&
+   row.position&&[row.position.x,row.position.y,row.position.z].every(Number.isFinite)&&row.rotation&&[row.rotation.x,row.rotation.y,row.rotation.z,row.rotation.w].every(Number.isFinite)&&
+   row.velocity&&[row.velocity.x,row.velocity.y,row.velocity.z].every(Number.isFinite)&&row.angularVelocity&&[row.angularVelocity.x,row.angularVelocity.y,row.angularVelocity.z].every(Number.isFinite)&&
+   Number.isFinite(row.health)&&typeof row.wrecked==='boolean'&&row.damage&&Array.isArray(row.damage.panels)&&Array.isArray(row.damage.doors)&&Array.isArray(row.damage.wheels)&&Array.isArray(row.colors));
+  this.networkWanted=new Set(rows.map(row=>row.id));
+  for(const car of [...this.cars])if(car.networkReplica&&car.networkId&&!this.networkWanted.has(car.networkId))this.removeVehicle(car);
+  for(const row of rows){
+   let car=[...this.cars].find(candidate=>candidate.networkId===row.id);
+   if(!car){
+    let closest=35;
+    for(const candidate of this.cars){if(candidate.networkReplica||candidate.missionCar&&!candidate.occupied||candidate.modelId!==row.modelId)continue;const p=candidate.car.body.translation(),d=Math.hypot(p.x-row.position.x,p.y-row.position.y,p.z-row.position.z);if(d<closest){closest=d;car=candidate;}}
+    if(car){car.networkId=row.id;car.networkReplica=true;}
+   }
+   if(!car){this.loadNetworkReplica(row);continue;}
+   this.applyNetworkCarState(car,row);
+  }
+ }
+ applyNetworkDrivers(members:readonly {id:string;state:{x:number;y:number;z:number;vehicleId?:string;vehicleControls?:{steering:number;throttle:number;brake:number;handbrake:boolean}}}[]){
+  if(!this.networkHost)return;
+  for(const car of this.cars){if(car.networkDriver&&this.remoteVehicle!==car)car.remoteControlled=false;car.networkDriver=undefined;}
+  for(const member of members){const state=member.state;if(!state.vehicleId||!state.vehicleControls)continue;const car=[...this.cars].find(candidate=>candidate.networkId===state.vehicleId);if(!car||car.disposed||car.wrecked||car.occupied||Math.hypot(car.car.body.translation().x-state.x,car.car.body.translation().y-state.y,car.car.body.translation().z-state.z)>8)continue;
+   if(this.remoteVehicle!==car)car.remoteControlled=true;car.networkDriver=state.vehicleControls;
+  }
+ }
+ applyNetworkCarHit(id:string,hit:{amount:number;piece?:number;explosive:boolean;direction?:{x:number;y:number;z:number};kind?:'bullet'|'melee'|'fire';weapon?:number;byPlayer?:boolean;point?:{x:number;y:number;z:number}}){
+  if(!this.networkHost)return false;
+  const car=[...this.cars].find(candidate=>candidate.networkId===id);
+  if(!car||car.disposed||car.networkReplica)return false;
+  return car.damage(hit.amount,undefined,hit.explosive,hit.direction,{kind:hit.kind,weapon:hit.weapon,byPlayer:hit.byPlayer,point:hit.point,piece:hit.piece});
+ }
+ private loadNetworkReplica(row:NetworkCarState){
+  if(this.networkReplicaLoads.has(row.id))return;
+  const load=(async()=>{
+   const catalog=await this.catalogReady;
+   if(this.networkHost||this.disposed||!this.networkWanted.has(row.id))return;
+   const assets=await loadFixedWorldCar(catalog,{modelId:row.modelId,primaryColor:-1,secondaryColor:-1,plateRegion:nativeWeatherRegion(this.sim.player.position.x,-this.sim.player.position.z),raining:this.raining?.()??false,playerColours:this.playerColours()});
+   if(this.networkHost||this.disposed||!this.networkWanted.has(row.id))return;
+   if(Array.isArray(row.colors)&&row.colors.length===4&&row.colors.every(color=>Array.isArray(color)&&color.length===3&&color.every(Number.isFinite)))assets.colors=row.colors.map(color=>[...color]) as typeof assets.colors;
+   const p=row.position,q=row.rotation,heading=Math.atan2(2*(q.w*q.y+q.x*q.z),1-2*(q.y*q.y+q.z*q.z));
+   const car=new WorldCar(this.sim,this.scene,assets,p,this.road,heading);car.networkId=row.id;car.networkReplica=true;this.trackCar(car);
+   car.car.body.setRotation(q,true);car.car.body.setBodyType(RAPIER.RigidBodyType.KinematicPositionBased,true);this.applyNetworkCarState(car,row);
+  })().catch(()=>{}).finally(()=>this.networkReplicaLoads.delete(row.id));
+  this.networkReplicaLoads.set(row.id,load);
+ }
+ private applyNetworkCarState(car:WorldCar,row:NetworkCarState){
+  const body=car.car.body,p=row.position,q=row.rotation;
+  if(body.bodyType()!==RAPIER.RigidBodyType.KinematicPositionBased)body.setBodyType(RAPIER.RigidBodyType.KinematicPositionBased,true);
+  body.setEnabled(true);body.setTranslation(p,true);body.setRotation(q,true);body.setLinvel(row.velocity,false);body.setAngvel(row.angularVelocity,false);
+  const damage=car.damageState,damageChanged=car.health!==row.health||car.wrecked!==row.wrecked||row.damage.panels.some((v,i)=>damage.panels[i]!==v)||row.damage.doors.some((v,i)=>damage.doors[i]!==v)||row.damage.wheels.some((v,i)=>damage.wheels[i]!==v);
+  if(damageChanged)car.applyNetworkDamageState(row.damage);
+  car.networkReplica=true;car.networkId=row.id;
+  car.onNetworkDamage=hit=>this.onNetworkCarDamage?.(row.id,hit);
+  if(row.colors.length===4&&row.colors.every((color,i)=>color.length===3&&color.some((v,j)=>car.assets.colors[i][j]!==v))){car.assets.colors=row.colors.map(color=>[...color]) as typeof car.assets.colors;car.car.setColors(car.assets.colors);}
+ }
  private nextCheck=0;
  private catalog?:Awaited<ReturnType<typeof openStaticWorldVehicles>>;
  constructor(private sim:Simulation,private scene:Scene,private road:Awaited<ReturnType<typeof loadWorldRoadMaterials>>,starter:WorldCar|undefined,private readonly base:string){
@@ -665,6 +742,7 @@ export class WorldFleet {
   return !!this.sim.world.intersectionWithShape(centre,rotation,shape);
  }
  async spawnTrafficCar(modelId:number,position:{x:number;y:number;z:number},heading:number,canPublish:()=>boolean=()=>true,roadblock?:RoadblockClearance){
+  if(this.networked&&!this.networkHost)return;
   const catalog=await this.catalogReady;
   if(!roadblock)this.prepareTrafficDriver?.(modelId);
   const assets=await loadFixedWorldCar(catalog,{modelId,primaryColor:-1,secondaryColor:-1,plateRegion:nativeWeatherRegion(this.sim.player.position.x,-this.sim.player.position.z),raining:this.raining?.()??false,playerColours:this.playerColours()});
@@ -1372,6 +1450,7 @@ export class WorldFleet {
   if(!cutscene)this.processGenerators(now);
  }
  private processGenerators(now:number){
+  if(this.networked&&!this.networkHost)return;
   if(!this.catalog)return;
   // CCarGenerator::Process: generators under 950 work while the player is outside, those at 950 or higher (the
   // interiors) while he is inside.

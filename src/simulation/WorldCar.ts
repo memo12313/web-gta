@@ -306,6 +306,13 @@ export class WorldCar extends DrivableVehicle {
  playerBikeBody?:()=>number|undefined;
   /** STATUS_PLAYER_REMOTE takes input independently of the actual driver/passenger. */
   remoteControlled=false;
+  /** Stable host identity and kinematic state for a car copied into a co-op guest's world. */
+  networkId?:string;
+  networkReplica=false;
+  networkDriver?:{steering:number;throttle:number;brake:number;handbrake:boolean};
+  onNetworkDamage?:(hit:{amount:number;piece?:number;explosive:boolean;direction?:{x:number;y:number;z:number};kind?:Exclude<CarDamageKind,'explosion'>;weapon?:number;byPlayer?:boolean;point?:{x:number;y:number;z:number}})=>void;
+  private localNetworkControls={steering:0,throttle:0,brake:0,handbrake:false};
+  networkControlState(){return {...this.localNetworkControls};}
   get controlled(){return this.occupied||this.remoteControlled;}
   trafficOrigin=false;
   partOfConvoy?:boolean;
@@ -474,7 +481,8 @@ export class WorldCar extends DrivableVehicle {
   * health one for one (the player's own car takes 0.95 of it, 0.42 once progress reaches 100%), plus
   * CAutomobile::VehicleDamage's component progression for the hit COL piece. Returns true only when the car is
   * wrecked. */
- damage(amount:number,collider?:number,explosive=false,shotDir?:{x:number;y:number;z:number},options:{kind?:Exclude<CarDamageKind,'explosion'>;byPlayer?:boolean;weapon?:number;by?:CarDamager|null;point?:{x:number;y:number;z:number}}={}){
+ damage(amount:number,collider?:number,explosive=false,shotDir?:{x:number;y:number;z:number},options:{kind?:Exclude<CarDamageKind,'explosion'>;byPlayer?:boolean;weapon?:number;by?:CarDamager|null;point?:{x:number;y:number;z:number};piece?:number}={}){
+  if(this.networkReplica&&this.onNetworkDamage){this.onNetworkDamage({amount,piece:options.piece??(collider===undefined?undefined:this.pieceOf(collider)),explosive,direction:shotDir,kind:options.kind,weapon:options.weapon,byPlayer:options.byPlayer,point:options.point});return false;}
   const kind:CarDamageKind=explosive?'explosion':options.kind??'bullet';
   if(this.wrecked||carRefusesDamage(this,kind)||options.weapon!==undefined&&!physicalCanBeDamaged(this.proofs,options.weapon))return false;
   // CVehicle::CanVehicleBeDamaged: a car only the player may damage (bInvulnerable) refuses anyone else's harm, and the
@@ -504,7 +512,7 @@ export class WorldCar extends DrivableVehicle {
   // 3 s later and blasts ripple through a row of cars. Any other weapon blows it up at once (BlowUpCar).
   const before=this.health;
   if(before>0)this.health=before>amount?before-amount:0;
-  const piece=collider===undefined?undefined:this.pieceOf(collider);
+  const piece=options.piece??(collider===undefined?undefined:this.pieceOf(collider));
   if(piece!==undefined&&amount>25&&this.canBeVisiblyDamaged)this.applyComponents(applyCollisionComponents(this.damageState,piece,amount,this.mass,{localDir:0,dirDotRight:0},Math.random,true),true);
   let destroyed=false;
   // A ped's weapon harm that the car survives raises CEventVehicleDamageWeapon (41) on its occupants, while it is
@@ -592,6 +600,13 @@ export class WorldCar extends DrivableVehicle {
   * shows its damaged atomic (SetPanelDamage at opened or damaged, SetBumperDamage at opened, SetDoorDamage at damaged),
   * and CAutomobile::Fix clears it. */
  visiblyDamaged=false;
+ applyNetworkDamageState(state:{health:number;wrecked:boolean;panels:readonly number[];doors:readonly number[];wheels:readonly number[]}){
+  this.health=Math.max(0,Math.min(1000,state.health));this.wrecked=state.wrecked;
+  if(state.panels.length===this.damageState.panels.length)state.panels.forEach((v,i)=>this.damageState.panels[i]=v);
+  if(state.doors.length===this.damageState.doors.length)state.doors.forEach((v,i)=>this.damageState.doors[i]=v);
+  if(state.wheels.length===this.damageState.wheels.length)state.wheels.forEach((v,i)=>this.damageState.wheels[i]=v);
+  this.engineRunning=!this.wrecked&&!this.engineBroken;this.refreshVisuals(true);
+ }
  private refreshVisuals(all=false){
   const p=this.damageState.panels;
   if(p.some((s,i)=>PANEL_FRAMES[i].startsWith('bump_')?s===DAMSTATE.opened:s===DAMSTATE.opened||s===DAMSTATE.damaged)||this.damageState.doors.some(s=>s===DAMSTATE.damaged))this.visiblyDamaged=true;
@@ -954,6 +969,13 @@ export class WorldCar extends DrivableVehicle {
  }
  movingComponentOffset(){const spec=movingComponentSpec(this.modelId);return this.movingComponent.offset(!!spec&&!!movingComponentPivot(this.assets.model,spec.frame));}
   beforeStep(seconds:number,axes:{x:number;y:number;forward?:boolean;back?:boolean},handbrake:boolean,sources?:ReadonlyMap<number,{source:NativeCollisionSource}>){
+   if(this.networkReplica){
+    const body=this.car.body;
+    if(body.bodyType()!==RAPIER.RigidBodyType.KinematicPositionBased)body.setBodyType(RAPIER.RigidBodyType.KinematicPositionBased,true);
+    if(this.occupied)this.localNetworkControls={steering:axes.x,throttle:(axes.forward??axes.y>0)?1:0,brake:(axes.back??axes.y<0)?1:0,handbrake};
+    else this.localNetworkControls={steering:0,throttle:0,brake:0,handbrake:false};
+    body.setEnabled(true);this.car.markStepStart();return;
+   }
    // Both participants need the incoming motion until the last car has processed contacts.
    this.stepVelocity=this.stepTurn=undefined;
    const settlingGround=this.settleSpawnGround;
@@ -1017,8 +1039,11 @@ export class WorldCar extends DrivableVehicle {
   // The native pedals themselves: a full brake through the pad (ProcessControlInputs) turns into reverse once the car has
   // stopped, and backed it away from CJ at its door, or from the driver it had just set down.
   const holding=!this.controlled&&this.holdForEntry?{steering:0,throttle:0,brake:1,handbrake:true,native:{steerAngle:0,gas:0,brake:1,handbrake:true}} as TrafficControls:undefined;
-  const p=this.input.pedals,ai=this.controlled&&!this.scriptDriven?undefined:!this.controlled&&this.driverOut?holding:holding??this.autopilot;p.accelerate=driving?((axes.forward??axes.y>0)?255:0):Math.round((ai?.throttle??0)*255);p.brake=driving?((axes.back??axes.y<0)?255:0):Math.round((ai?.brake??0)*255);
-  p.handbrake=this.controlled&&!this.scriptDriven?(driving&&handbrake)||this.exitHandbrake||this.exitHeld:ai?.handbrake??!this.abandoned;
+  const network=this.networkDriver&&!this.controlsDisabled?this.networkDriver:undefined;
+  const p=this.input.pedals,ai=this.controlled&&!this.scriptDriven?undefined:!this.controlled&&this.driverOut?holding:holding??this.autopilot;
+  p.accelerate=network?Math.round(Math.max(0,Math.min(1,network.throttle))*255):driving?((axes.forward??axes.y>0)?255:0):Math.round((ai?.throttle??0)*255);
+  p.brake=network?Math.round(Math.max(0,Math.min(1,network.brake))*255):driving?((axes.back??axes.y<0)?255:0):Math.round((ai?.brake??0)*255);
+  p.handbrake=network?network.handbrake:this.controlled&&!this.scriptDriven?(driving&&handbrake)||this.exitHandbrake||this.exitHeld:ai?.handbrake??!this.abandoned;
   // ProcessControlInputs' automaticallyHandBrake: while the driver waits to slow down, is dragged out or holds exit,
   // the gas is 0 and the brake full, not the handbrake alone.
   p.automaticallyHandbrake=this.controlled&&(this.exitHandbrake||this.exitHeld);
@@ -1027,7 +1052,7 @@ export class WorldCar extends DrivableVehicle {
   // These are the native pedals themselves (the S key's brake-then-reverse must not drive an empty car backwards).
   const abandoned=!this.controlled&&!ai&&this.abandoned?(()=>{const v=this.car.body.linvel(),s=1/50;return {steerAngle:0,gas:0,brake:(v.x*v.x+v.y*v.y+v.z*v.z)*s*s<.01?.2:0,handbrake:false};})():undefined;
   if(abandoned){p.accelerate=0;p.brake=0;p.handbrake=false;}// CPad::GetSteeringLeftRight answers 0 while player controls are disabled.
-  this.input.steering.steeringAxis=driving?(this.controlsDisabled?0:padSteeringAxis(axes.x)):padSteeringAxis(ai?.steering??0);
+  this.input.steering.steeringAxis=network?padSteeringAxis(network.steering):driving?(this.controlsDisabled?0:padSteeringAxis(axes.x)):padSteeringAxis(ai?.steering??0);
   if(this.wrecked){p.accelerate=0;p.brake=0;p.handbrake=true;}
   // CAutomobile::ProcessControlInputs: a broken engine gives no gas, a 0.05 brake and no handbrake.
   if(this.engineBroken){p.accelerate=0;p.brake=Math.round(.05*255);p.handbrake=false;}

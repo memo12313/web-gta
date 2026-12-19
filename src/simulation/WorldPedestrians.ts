@@ -872,7 +872,9 @@ export class WorldPedestrians {
  }
  networkSnapshot(){
   if(!this.networkHost)return [];
-  return this.people.slice(0,192).map(p=>({id:p.id,model:p.modelRef,x:p.actor.player.position.x,y:p.actor.player.position.y,z:p.actor.player.position.z,
+  const at=this.sim.player.position;
+  return this.people.filter(p=>{const q=p.actor.player.position,reach=p.mission?420:180;return Math.hypot(q.x-at.x,q.y-at.y,q.z-at.z)<reach;})
+   .sort((a,b)=>(b.mission?1:0)-(a.mission?1:0)||(()=>{const p=a.actor.player.position,q=b.actor.player.position;return Math.hypot(p.x-at.x,p.y-at.y,p.z-at.z)-Math.hypot(q.x-at.x,q.y-at.y,q.z-at.z);})()).slice(0,64).map(p=>({id:p.id,model:p.modelRef,x:p.actor.player.position.x,y:p.actor.player.position.y,z:p.actor.player.position.z,
    heading:p.actor.player.heading,speed:p.actor.player.speed,health:p.health,armour:p.armour??0,down:p.down>0,
    reaction:p.view.reactionName,officer:p.officer,gang:p.gang}));
  }
